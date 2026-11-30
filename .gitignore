@@ -1,0 +1,25 @@
+# Private workspace data & local configs
+private/
+config.json
+config.local.json
+*.private.json
+data.json
+data.json.tmp
+data.json.corrupt.*
+*.lock
+backups/
+*.xmind
+
+# Logs & temporary test outputs
+*.log
+*.test
+*.out
+coverage.out
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Build artifacts
+*.exe
+dist/

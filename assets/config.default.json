@@ -1,0 +1,329 @@
+{
+  "schema_version": 1,
+  "settings": {
+    "window_mode": "edge_hide",
+    "edge_side": "right",
+    "auto_hide_delay_ms": 400,
+    "opacity": 0.95,
+    "sound_enabled": false,
+    "sound_file": "",
+    "default_remind_time": "09:30",
+    "startup_missed_reminder": true,
+    "auto_start": false
+  },
+  "holidays": {
+    "2026": {
+      "off": [
+        "2026-01-01",
+        "2026-01-02",
+        "2026-01-03",
+        "2026-02-15",
+        "2026-02-16",
+        "2026-02-17",
+        "2026-02-18",
+        "2026-02-19",
+        "2026-02-20",
+        "2026-02-21",
+        "2026-02-22",
+        "2026-02-23",
+        "2026-04-04",
+        "2026-04-05",
+        "2026-04-06",
+        "2026-05-01",
+        "2026-05-02",
+        "2026-05-03",
+        "2026-05-04",
+        "2026-05-05",
+        "2026-06-19",
+        "2026-06-20",
+        "2026-06-21",
+        "2026-09-25",
+        "2026-09-26",
+        "2026-09-27",
+        "2026-10-01",
+        "2026-10-02",
+        "2026-10-03",
+        "2026-10-04",
+        "2026-10-05",
+        "2026-10-06",
+        "2026-10-07"
+      ],
+      "work": [
+        "2026-01-04",
+        "2026-02-14",
+        "2026-02-28",
+        "2026-05-09",
+        "2026-09-20",
+        "2026-10-10"
+      ]
+    },
+    "2027": {
+      "off": [
+        "2027-01-01",
+        "2027-01-02",
+        "2027-01-03",
+        "2027-02-05",
+        "2027-02-06",
+        "2027-02-07",
+        "2027-02-08",
+        "2027-02-09",
+        "2027-02-10",
+        "2027-02-11",
+        "2027-02-12",
+        "2027-02-13",
+        "2027-04-03",
+        "2027-04-04",
+        "2027-04-05",
+        "2027-05-01",
+        "2027-05-02",
+        "2027-05-03",
+        "2027-05-04",
+        "2027-05-05",
+        "2027-06-09",
+        "2027-09-15",
+        "2027-10-01",
+        "2027-10-02",
+        "2027-10-03",
+        "2027-10-04",
+        "2027-10-05",
+        "2027-10-06",
+        "2027-10-07"
+      ],
+      "work": [
+        "2027-01-31",
+        "2027-02-14",
+        "2027-05-08",
+        "2027-09-26",
+        "2027-10-09"
+      ]
+    }
+  },
+  "tasks": [
+    {
+      "id": "monthly_base_archive",
+      "title": "月初基础数据归档",
+      "category": "月度例行",
+      "enabled": true,
+      "priority": "high",
+      "schedule": {
+        "type": "nth_workday",
+        "nth": 2
+      },
+      "remind_time": "09:15",
+      "strong_remind": true,
+      "hint": "先校验上月原始导出文件编码与行数，再按年月目录归档并生成备份校验清单。",
+      "paths": [
+        {
+          "label": "当月归档目录",
+          "path": "D:\\WorkData\\Archive\\{YYYY}\\{MM}"
+        },
+        {
+          "label": "共享模板库",
+          "path": "\\\\fileserver\\shared\\templates\\{YYYYMM}"
+        }
+      ],
+      "steps": [
+        {
+          "id": "s1",
+          "text": "导出并核对上月基础明细表行数与汇总值",
+          "required": true
+        },
+        {
+          "id": "s2",
+          "text": "按统一命名规范归档至年月目录",
+          "required": true
+        },
+        {
+          "id": "s3",
+          "text": "在归档台账中登记完成时间",
+          "required": true
+        }
+      ],
+      "auto_complete_on_steps": false
+    },
+    {
+      "id": "periodic_notice_dispatch",
+      "title": "周期性通知发送",
+      "category": "例行协同",
+      "enabled": true,
+      "priority": "normal",
+      "schedule": {
+        "type": "fixed_days",
+        "days": [10, 15, 20],
+        "overflow_strategy": "last_day_of_month",
+        "holiday_adjust": "next_workday"
+      },
+      "remind_time": "10:00",
+      "strong_remind": true,
+      "hint": "发送前核对收件名单与当期截止日期，避免沿用上期模板文字。",
+      "paths": [
+        {
+          "label": "通知模板目录",
+          "path": "D:\\WorkData\\Templates\\Notices"
+        }
+      ],
+      "steps": [
+        {
+          "id": "s1",
+          "text": "更新当期通知正文与附件数据口径",
+          "required": true
+        },
+        {
+          "id": "s2",
+          "text": "发送通知并保存回执截图",
+          "required": true
+        }
+      ],
+      "auto_complete_on_steps": true
+    },
+    {
+      "id": "late_month_doc_reconcile",
+      "title": "下旬单据核对与汇总",
+      "category": "数据核对",
+      "enabled": true,
+      "priority": "high",
+      "schedule": {
+        "type": "window",
+        "start_day": 21,
+        "end_day": 26,
+        "daily_remind": true
+      },
+      "remind_time": "14:00",
+      "strong_remind": false,
+      "hint": "重点比对跨部门汇总口径差异，异常条目先标黄登记后再复核。",
+      "paths": [
+        {
+          "label": "单据核对工作簿",
+          "path": "D:\\WorkData\\Reconcile\\{YYYY}\\{YYYYMM}"
+        }
+      ],
+      "steps": [
+        {
+          "id": "s1",
+          "text": "收集各来源当月待核对单据清单",
+          "required": true
+        },
+        {
+          "id": "s2",
+          "text": "执行交叉比对并清理差异项",
+          "required": true
+        },
+        {
+          "id": "s3",
+          "text": "输出汇总校验表并归档",
+          "required": true
+        }
+      ],
+      "auto_complete_on_steps": false
+    },
+    {
+      "id": "monthly_yoy_mom_report",
+      "title": "月度同比环比分析表",
+      "category": "数据分析",
+      "enabled": true,
+      "priority": "high",
+      "schedule": {
+        "type": "after_task",
+        "depends_on": "late_month_doc_reconcile",
+        "offset_workdays": 0
+      },
+      "remind_time": "15:00",
+      "strong_remind": true,
+      "hint": "依赖下旬单据核对完成后的定稿数据；刷新透视表后检查同比、环比公式无除零错误。",
+      "paths": [
+        {
+          "label": "月度分析报表目录",
+          "path": "D:\\WorkData\\Reports\\{YYYY}\\{MM}"
+        }
+      ],
+      "steps": [
+        {
+          "id": "s1",
+          "text": "导入定稿汇总数据并刷新计算表",
+          "required": true
+        },
+        {
+          "id": "s2",
+          "text": "核对关键指标同比与环比波动说明",
+          "required": true
+        },
+        {
+          "id": "s3",
+          "text": "导出终版表格与摘要说明",
+          "required": true
+        }
+      ],
+      "auto_complete_on_steps": false
+    },
+    {
+      "id": "month_end_closing_check",
+      "title": "月末数据收口核查",
+      "category": "月度例行",
+      "enabled": true,
+      "priority": "high",
+      "schedule": {
+        "type": "nth_workday",
+        "nth": -1
+      },
+      "remind_time": "15:30",
+      "strong_remind": true,
+      "hint": "确认本月所有待办与归档文件无遗漏，完成本地目录只读封存。",
+      "paths": [
+        {
+          "label": "月末封存目录",
+          "path": "D:\\WorkData\\Closing\\{YYYY}\\{YYYYMM}"
+        }
+      ],
+      "steps": [
+        {
+          "id": "s1",
+          "text": "核查本月全部周期任务是否闭环",
+          "required": true
+        },
+        {
+          "id": "s2",
+          "text": "打包归档本月核心台账与分析文档",
+          "required": true
+        }
+      ],
+      "auto_complete_on_steps": false
+    },
+    {
+      "id": "adhoc_record_creation",
+      "title": "常规专项建档流程",
+      "category": "专项模板",
+      "enabled": true,
+      "priority": "normal",
+      "schedule": {
+        "type": "manual_recurring"
+      },
+      "remind_time": "09:30",
+      "strong_remind": false,
+      "hint": "收到临时专项建档需求时，在贴纸中点击「新建执行实例」按步骤跟踪。",
+      "paths": [
+        {
+          "label": "专项建档模板",
+          "path": "D:\\WorkData\\Templates\\SpecialRecord"
+        }
+      ],
+      "steps": [
+        {
+          "id": "s1",
+          "text": "核对申请要素与附件齐全性",
+          "required": true
+        },
+        {
+          "id": "s2",
+          "text": "按编码规则建立记录并复核关键字段",
+          "required": true
+        },
+        {
+          "id": "s3",
+          "text": "反馈建档结果并留存记录",
+          "required": true
+        }
+      ],
+      "auto_complete_on_steps": true
+    }
+  ]
+}
