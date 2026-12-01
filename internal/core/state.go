@@ -43,6 +43,7 @@ type StepSnapshot struct {
 // TaskProgress 记录单条月度任务实例的运行态进度。
 type TaskProgress struct {
 	Status              string         `json:"status"`
+	Waiting             bool           `json:"waiting,omitempty"`
 	Note                string         `json:"note,omitempty"`
 	TitleSnapshot       string         `json:"title_snapshot,omitempty"`
 	StepsSnapshotted    bool           `json:"steps_snapshotted,omitempty"`
@@ -64,6 +65,7 @@ type ManualTodo struct {
 	Title             string  `json:"title"`
 	DueDate           *string `json:"due_date"`
 	Done              bool    `json:"done"`
+	Waiting           bool    `json:"waiting,omitempty"`
 	Order             int     `json:"order"`
 	CreatedAt         string  `json:"created_at"`
 	CompletedAt       *string `json:"completed_at"`

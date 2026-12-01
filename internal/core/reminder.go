@@ -147,6 +147,9 @@ func (p *ReminderPlanner) collectDueReminders(cfg *config.Config, state *State, 
 		if item.Status == StatusDone || item.TransferredToTodoID != "" || item.NoTriggerThisMonth {
 			continue
 		}
+		if item.ScheduleType == config.ScheduleTypeManualRecurring && item.Waiting {
+			continue
+		}
 		if item.ScheduleType == config.ScheduleTypeManualRecurring && item.ScheduledDate == nil {
 			continue
 		}

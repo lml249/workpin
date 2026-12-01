@@ -451,12 +451,13 @@ WorkPin 严格执行**配置与运行数据分离**：
   - 随来随办模板任务（`manual_recurring`）：用户每次新建实例生成 `<task_id>@<序号>`（例如 `"adhoc_record_creation@1"`），可附带自定义实例备注 `note`（界面展示为 `<模板名> · <备注>`），并可按需写入 `due_date`（`YYYY-MM-DD`）开启预约提醒。
 - **单条任务状态字段**：
   - `status`: `"pending"` | `"in_progress"` | `"done"`
+  - `waiting`: 可选布尔值（缺省 `false`），仅用于 `manual_recurring` 随来随办实例标记「等待中」（等待外部反馈）；处于等待中时不进今日重点、不触发提醒、不占贴边胶囊黄格，完成或重新设置预约提醒日时自动清空
   - `due_date`: 可选 `YYYY-MM-DD`，用于 `after_task` 后继截止日或 `manual_recurring` 实例的预约提醒日（为空表示无预约提醒）
   - `completed_at`: ISO-8601 本地时间戳（未完成时为 `null`）
   - `steps_done`: 已勾选的子步骤 `id` 列表
   - `snoozed_until`: 推迟提醒截止时间戳（无推迟时为 `null`）
   - `muted_date`: 若用户点击「今日不再提示」，记录当天 `YYYY-MM-DD`，次日自动恢复提醒
-- **`manual_todos`（手动临时待办）**：存储日常快速录入的临时事项，支持 `order` 排序、`due_date` 可选截止日、`from_month`（若从上月未清零项转入则记录来源月份）与 `from_key`（与 `from_month` 组合记录上月来源项的唯一键，用于跨月转入防重；普通新建待办为 `null`）。
+- **`manual_todos`（手动临时待办）**：存储日常快速录入的临时事项，支持 `order` 排序、`waiting` 可选布尔值（缺省 `false`，标为「等待中」时归入主贴纸「等待中」分区、不进今日重点、不触发提醒且不占贴边胶囊红/黄格，勾选完成时自动清空）、`due_date` 可选截止日、`from_month`（若从上月未清零项转入则记录来源月份）与 `from_key`（与 `from_month` 组合记录上月来源项的唯一键，用于跨月转入防重；普通新建待办为 `null`）。
 
 ### 3.2 `data.json` 结构示例
 

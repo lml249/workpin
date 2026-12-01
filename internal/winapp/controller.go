@@ -214,6 +214,23 @@ func (c *Controller) SetManualInstanceDueDate(monthKey, instanceKey, dueDate str
 	return c.cloneSnapshotLocked(), nil
 }
 
+// ToggleManualInstanceWaiting 切换指定 manual_recurring 实例的「等待中」状态并原子落盘。
+func (c *Controller) ToggleManualInstanceWaiting(monthKey, instanceKey string) (ViewSnapshot, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := c.nowFn()
+	err := c.store.Update(now, func(st *core.State) error {
+		_, err := core.ToggleManualInstanceWaiting(st, monthKey, instanceKey, now)
+		return err
+	})
+	if err != nil {
+		return c.cloneSnapshotLocked(), err
+	}
+	c.rebuildSnapshotLocked(now)
+	return c.cloneSnapshotLocked(), nil
+}
+
 // DeleteManualInstance 删除指定月份的 manual_recurring 实例并原子落盘。
 func (c *Controller) DeleteManualInstance(monthKey, instanceKey string) (ViewSnapshot, error) {
 	c.mu.Lock()
@@ -260,6 +277,23 @@ func (c *Controller) ToggleManualTodo(todoID string) (ViewSnapshot, error) {
 	now := c.nowFn()
 	err := c.store.Update(now, func(st *core.State) error {
 		_, err := core.ToggleManualTodo(st, todoID, now)
+		return err
+	})
+	if err != nil {
+		return c.cloneSnapshotLocked(), err
+	}
+	c.rebuildSnapshotLocked(now)
+	return c.cloneSnapshotLocked(), nil
+}
+
+// ToggleManualTodoWaiting 切换临时待办的「等待中」状态并原子落盘。
+func (c *Controller) ToggleManualTodoWaiting(todoID string) (ViewSnapshot, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := c.nowFn()
+	err := c.store.Update(now, func(st *core.State) error {
+		_, err := core.ToggleManualTodoWaiting(st, todoID, now)
 		return err
 	})
 	if err != nil {

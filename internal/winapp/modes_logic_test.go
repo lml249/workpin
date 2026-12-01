@@ -904,6 +904,29 @@ func TestFormatTaskMetaManualRecurring(t *testing.T) {
 			wantTone: TaskMetaToneDanger,
 		},
 		{
+			name: "等待中（无预约日）",
+			item: core.TaskItemView{
+				ScheduleType: config.ScheduleTypeManualRecurring,
+				Status:       core.StatusInProgress,
+				Waiting:      true,
+				Steps:        steps,
+			},
+			wantText: "等待中 · 步骤 1/2",
+			wantTone: TaskMetaToneWarn,
+		},
+		{
+			name: "等待中（带原预约日）",
+			item: core.TaskItemView{
+				ScheduleType:  config.ScheduleTypeManualRecurring,
+				Status:        core.StatusInProgress,
+				Waiting:       true,
+				ScheduledDate: &d20,
+				Steps:         steps,
+			},
+			wantText: "等待中 · 12-20 · 步骤 1/2",
+			wantTone: TaskMetaToneWarn,
+		},
+		{
 			name: "已完成",
 			item: core.TaskItemView{
 				ScheduleType: config.ScheduleTypeManualRecurring,
@@ -946,21 +969,120 @@ func TestCountEdgeStripTasksManualRecurringDueDate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateManualInstance failed: %v", err)
 	}
+	eval := core.NewRuleEvaluator(cfg)
+
+	// 无预约日、未等待：属于当前干活区，计入黄格（todayPending=0, inProgress=1）。
+	mvActive := eval.Evaluate(t10, st)
+	if tp, ip := CountEdgeStripTasks(mvActive); tp != 0 || ip != 1 {
+		t.Fatalf("active manual instance CountEdgeStripTasks = (%d, %d), want (0, 1)", tp, ip)
+	}
+
+	// 预约未来提醒日（2026-12-20 未到）：免占黄格与红格（todayPending=0, inProgress=0）。
 	if err := core.SetManualInstanceDueDate(st, "2026-12", k, "2026-12-20", t10); err != nil {
 		t.Fatalf("SetManualInstanceDueDate failed: %v", err)
 	}
-
-	eval := core.NewRuleEvaluator(cfg)
-	// 未到 20 日：计入黄格（inProgress=1, todayPending=0）。
 	mvBefore := eval.Evaluate(time.Date(2026, 12, 15, 10, 0, 0, 0, time.Local), st)
-	if tp, ip := CountEdgeStripTasks(mvBefore); tp != 0 || ip != 1 {
-		t.Fatalf("12-15 CountEdgeStripTasks = (%d, %d), want (0, 1)", tp, ip)
+	if tp, ip := CountEdgeStripTasks(mvBefore); tp != 0 || ip != 0 {
+		t.Fatalf("12-15 future scheduled CountEdgeStripTasks = (%d, %d), want (0, 0)", tp, ip)
 	}
 
-	// 到 20 日：升入 TodayFocus，计入红格（todayPending=1, inProgress=0）。
+	// 到 20 日当天：升入 TodayFocus，自动计入红格（todayPending=1, inProgress=0）。
 	mvDue := eval.Evaluate(time.Date(2026, 12, 20, 10, 0, 0, 0, time.Local), st)
 	if tp, ip := CountEdgeStripTasks(mvDue); tp != 1 || ip != 0 {
-		t.Fatalf("12-20 CountEdgeStripTasks = (%d, %d), want (1, 0)", tp, ip)
+		t.Fatalf("12-20 due CountEdgeStripTasks = (%d, %d), want (1, 0)", tp, ip)
+	}
+}
+
+func TestPartitionWaitingItemsAndEdgeStripConsistency(t *testing.T) {
+	cfg := &config.Config{
+		SchemaVersion: 1,
+		Settings:      config.DefaultSettings(),
+		Holidays: map[string]config.YearHolidays{
+			"2026": {},
+		},
+		Tasks: []config.Task{
+			{
+				ID:       "adhoc_archive",
+				Title:    "常规专项建档",
+				Schedule: config.Schedule{Type: config.ScheduleTypeManualRecurring},
+			},
+		},
+	}
+	st := core.NewEmptyState()
+	t10 := time.Date(2026, 12, 10, 10, 0, 0, 0, time.Local)
+
+	// 1. 随来随办实例：active / waiting / future-scheduled
+	kActive, _ := core.CreateManualInstance(cfg, st, "2026-12", "adhoc_archive", "批次A", t10)
+	kWaiting, _ := core.CreateManualInstance(cfg, st, "2026-12", "adhoc_archive", "批次B", t10)
+	kFuture, _ := core.CreateManualInstance(cfg, st, "2026-12", "adhoc_archive", "批次C", t10)
+	if _, err := core.ToggleManualInstanceWaiting(st, "2026-12", kWaiting, t10); err != nil {
+		t.Fatalf("ToggleManualInstanceWaiting failed: %v", err)
+	}
+	if err := core.SetManualInstanceDueDate(st, "2026-12", kFuture, "2026-12-20", t10); err != nil {
+		t.Fatalf("SetManualInstanceDueDate failed: %v", err)
+	}
+
+	// 2. 临时待办：active / waiting / done
+	tdActive, _ := core.AddManualTodo(st, "当前待办", nil, t10)
+	tdWaiting, _ := core.AddManualTodo(st, "等待外部反馈", nil, t10)
+	tdDone, _ := core.AddManualTodo(st, "已完成待办", nil, t10)
+	if _, err := core.ToggleManualTodoWaiting(st, tdWaiting.ID, t10); err != nil {
+		t.Fatalf("ToggleManualTodoWaiting failed: %v", err)
+	}
+	if _, err := core.ToggleManualTodo(st, tdDone.ID, t10); err != nil {
+		t.Fatalf("ToggleManualTodo failed: %v", err)
+	}
+
+	eval := core.NewRuleEvaluator(cfg)
+	mv := eval.Evaluate(time.Date(2026, 12, 15, 10, 0, 0, 0, time.Local), st)
+	activeInProg, waitingTasks, activeTodos, waitingTodos := PartitionWaitingItems(mv)
+
+	if len(activeInProg) != 1 || activeInProg[0].InstanceKey != kActive {
+		t.Fatalf("activeInProgress = %+v, want only %s", activeInProg, kActive)
+	}
+	if len(waitingTasks) != 2 {
+		t.Fatalf("waitingTasks len = %d, want 2 (waiting + future-scheduled)", len(waitingTasks))
+	}
+	if len(activeTodos) != 2 || activeTodos[0].ID != tdActive.ID || activeTodos[1].ID != tdDone.ID {
+		t.Fatalf("activeTodos = %+v, want [active, done]", activeTodos)
+	}
+	if len(waitingTodos) != 1 || waitingTodos[0].ID != tdWaiting.ID {
+		t.Fatalf("waitingTodos = %+v, want only %s", waitingTodos, tdWaiting.ID)
+	}
+
+	// 胶囊计数与分区严格一致：红格=1(active todo)，黄格=1(active inProgress)。
+	if tp, ip := CountEdgeStripTasks(mv); tp != 1 || ip != 1 {
+		t.Fatalf("12-15 CountEdgeStripTasks = (%d, %d), want (1, 1)", tp, ip)
+	}
+
+	// 取消临时待办与随来随办的等待状态：恢复红格 +1、黄格 +1。
+	if _, err := core.ToggleManualTodoWaiting(st, tdWaiting.ID, t10); err != nil {
+		t.Fatalf("unwait todo failed: %v", err)
+	}
+	if _, err := core.ToggleManualInstanceWaiting(st, "2026-12", kWaiting, t10); err != nil {
+		t.Fatalf("unwait instance failed: %v", err)
+	}
+	mvUnwait := eval.Evaluate(time.Date(2026, 12, 15, 10, 0, 0, 0, time.Local), st)
+	activeInProg2, waitingTasks2, activeTodos2, waitingTodos2 := PartitionWaitingItems(mvUnwait)
+	if len(activeInProg2) != 2 || len(waitingTasks2) != 1 || len(activeTodos2) != 3 || len(waitingTodos2) != 0 {
+		t.Fatalf("unwait partition mismatch: activeInProg=%d waitingTasks=%d activeTodos=%d waitingTodos=%d",
+			len(activeInProg2), len(waitingTasks2), len(activeTodos2), len(waitingTodos2))
+	}
+	if tp, ip := CountEdgeStripTasks(mvUnwait); tp != 2 || ip != 2 {
+		t.Fatalf("unwait CountEdgeStripTasks = (%d, %d), want (2, 2)", tp, ip)
+	}
+
+	// 到 20 日当天：kFuture 自动从 waitingTasks 升入 TodayFocus，红格 +1。
+	mv20 := eval.Evaluate(time.Date(2026, 12, 20, 10, 0, 0, 0, time.Local), st)
+	_, waitingTasks20, _, _ := PartitionWaitingItems(mv20)
+	if len(waitingTasks20) != 0 {
+		t.Fatalf("12-20 waitingTasks should be empty, got %+v", waitingTasks20)
+	}
+	if len(mv20.TodayFocus) != 1 || mv20.TodayFocus[0].InstanceKey != kFuture {
+		t.Fatalf("12-20 TodayFocus should contain %s, got %+v", kFuture, mv20.TodayFocus)
+	}
+	if tp, ip := CountEdgeStripTasks(mv20); tp != 3 || ip != 2 {
+		t.Fatalf("12-20 CountEdgeStripTasks = (%d, %d), want (3, 2)", tp, ip)
 	}
 }
 

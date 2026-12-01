@@ -104,6 +104,7 @@ func ToggleStep(cfg *config.Config, state *State, monthKey, instanceKey, stepID 
 	} else {
 		if found && task.AutoCompleteOnSteps && requiredCount > 0 && allRequiredDone {
 			prog.Status = StatusDone
+			prog.Waiting = false
 			prog.CompletedAt = stringPtr(now.Format(time.RFC3339))
 			prog.SnoozedUntil = nil
 			autoCompleted = true
@@ -150,6 +151,7 @@ func ToggleTaskDone(cfg *config.Config, state *State, monthKey, instanceKey stri
 		done = false
 	} else {
 		prog.Status = StatusDone
+		prog.Waiting = false
 		prog.CompletedAt = stringPtr(now.Format(time.RFC3339))
 		prog.SnoozedUntil = nil
 		done = true
@@ -291,6 +293,7 @@ func SetManualInstanceDueDate(state *State, monthKey, instanceKey, dueDate strin
 			return err
 		}
 		prog.DueDate = d.String()
+		prog.Waiting = false
 	}
 
 	prog.SnoozedUntil = nil
@@ -299,6 +302,30 @@ func SetManualInstanceDueDate(state *State, monthKey, instanceKey, dueDate strin
 	prog.LastRemindedBatch = ""
 	state.UpdatedAt = now.Format(time.RFC3339)
 	return nil
+}
+
+// ToggleManualInstanceWaiting 切换指定 manual_recurring 实例的「等待中」状态。
+// 已完成实例或缺失实例均返回明确错误，绝不补建缺失实例。
+func ToggleManualInstanceWaiting(state *State, monthKey, instanceKey string, now time.Time) (bool, error) {
+	if state == nil {
+		return false, fmt.Errorf("运行态 state 不能为空")
+	}
+	if _, _, err := ParseMonthKey(monthKey); err != nil {
+		return false, err
+	}
+	if !isManualRecurringInstanceKey(instanceKey) {
+		return false, fmt.Errorf("实例 %q 不是 manual_recurring 实例，不支持切换等待状态", instanceKey)
+	}
+	prog, err := lookupManualProgress(state, monthKey, instanceKey)
+	if err != nil {
+		return false, err
+	}
+	if prog.Status == StatusDone {
+		return false, fmt.Errorf("已完成实例不支持切换等待状态")
+	}
+	prog.Waiting = !prog.Waiting
+	state.UpdatedAt = now.Format(time.RFC3339)
+	return prog.Waiting, nil
 }
 
 // DeleteManualInstance 删除指定月份中的 manual_recurring 实例。
@@ -400,12 +427,31 @@ func ToggleManualTodo(state *State, todoID string, now time.Time) (bool, error) 
 		if td.ID == todoID {
 			td.Done = !td.Done
 			if td.Done {
+				td.Waiting = false
 				td.CompletedAt = stringPtr(now.Format(time.RFC3339))
 			} else {
 				td.CompletedAt = nil
 			}
 			state.UpdatedAt = now.Format(time.RFC3339)
 			return td.Done, nil
+		}
+	}
+	return false, fmt.Errorf("未找到临时待办 %q", todoID)
+}
+
+// ToggleManualTodoWaiting 切换手动临时待办的「等待中」状态。
+func ToggleManualTodoWaiting(state *State, todoID string, now time.Time) (bool, error) {
+	if state == nil {
+		return false, fmt.Errorf("运行态 state 不能为空")
+	}
+	for _, td := range state.ManualTodos {
+		if td.ID == todoID {
+			if td.Done {
+				return false, fmt.Errorf("已完成待办不支持切换等待状态")
+			}
+			td.Waiting = !td.Waiting
+			state.UpdatedAt = now.Format(time.RFC3339)
+			return td.Waiting, nil
 		}
 	}
 	return false, fmt.Errorf("未找到临时待办 %q", todoID)

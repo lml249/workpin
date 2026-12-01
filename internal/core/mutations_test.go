@@ -617,3 +617,191 @@ func TestManualFollowUpDates(t *testing.T) {
 		t.Fatalf("2026-01-31 anchor=30 nextMonth = %v, want 2026-02-28", nextMF)
 	}
 }
+
+func TestToggleManualTodoWaitingAndReminderSuppression(t *testing.T) {
+	loc := testLoc()
+	cfg := &config.Config{
+		SchemaVersion: 1,
+		Settings:      config.DefaultSettings(),
+		Holidays: map[string]config.YearHolidays{
+			"2026": {},
+		},
+	}
+	st := NewEmptyState()
+	now := time.Date(2026, 12, 10, 10, 0, 0, 0, loc)
+	dueToday := "2026-12-10"
+	dueOverdue := "2026-12-08"
+
+	tdToday, err := AddManualTodo(st, "等待外部反馈的今日待办", &dueToday, now)
+	if err != nil {
+		t.Fatalf("AddManualTodo(today) failed: %v", err)
+	}
+	tdOverdue, err := AddManualTodo(st, "等待外部反馈的逾期待办", &dueOverdue, now)
+	if err != nil {
+		t.Fatalf("AddManualTodo(overdue) failed: %v", err)
+	}
+
+	// 不存在的待办报错。
+	if _, err := ToggleManualTodoWaiting(st, "todo_missing", now); err == nil {
+		t.Fatalf("expected error for missing todo")
+	}
+
+	// 设为等待中。
+	w1, err := ToggleManualTodoWaiting(st, tdToday.ID, now)
+	if err != nil || !w1 || !tdToday.Waiting {
+		t.Fatalf("ToggleManualTodoWaiting(today) = (%v, %v), want (true, nil)", w1, err)
+	}
+	w2, err := ToggleManualTodoWaiting(st, tdOverdue.ID, now)
+	if err != nil || !w2 || !tdOverdue.Waiting {
+		t.Fatalf("ToggleManualTodoWaiting(overdue) = (%v, %v), want (true, nil)", w2, err)
+	}
+
+	// 设为等待中后：不进入 TodayFocus，也不触发 EvaluateTick / EvaluateMissed。
+	eval := NewRuleEvaluator(cfg)
+	mv := eval.Evaluate(now, st)
+	if len(mv.TodayFocus) != 0 {
+		t.Fatalf("waiting todos must not enter TodayFocus, got %+v", mv.TodayFocus)
+	}
+	if len(mv.ManualTodos) != 2 || !mv.ManualTodos[0].Waiting || !mv.ManualTodos[1].Waiting {
+		t.Fatalf("ManualTodoView.Waiting not propagated: %+v", mv.ManualTodos)
+	}
+	planner := NewReminderPlanner()
+	if got := planner.EvaluateTick(cfg, st, now); len(got) != 0 {
+		t.Fatalf("waiting todos must not trigger EvaluateTick, got %+v", got)
+	}
+	if got := planner.EvaluateMissed(cfg, st, now, "boot-1"); len(got) != 0 {
+		t.Fatalf("waiting todos must not trigger EvaluateMissed, got %+v", got)
+	}
+
+	// 取消等待后恢复进入 TodayFocus 并触发提醒。
+	w1Off, err := ToggleManualTodoWaiting(st, tdToday.ID, now.Add(time.Minute))
+	if err != nil || w1Off || tdToday.Waiting {
+		t.Fatalf("ToggleManualTodoWaiting(off) = (%v, %v), want (false, nil)", w1Off, err)
+	}
+	mv2 := eval.Evaluate(now.Add(time.Minute), st)
+	if len(mv2.TodayFocus) != 1 || mv2.TodayFocus[0].TodoID != tdToday.ID {
+		t.Fatalf("unwaited due-today todo should return to TodayFocus, got %+v", mv2.TodayFocus)
+	}
+	if got := planner.EvaluateTick(cfg, st, now.Add(time.Minute)); len(got) != 1 || got[0].TodoID != tdToday.ID {
+		t.Fatalf("unwaited due-today todo should trigger EvaluateTick, got %+v", got)
+	}
+
+	// 勾选完成自动清空 Waiting；已完成待办拒绝切换等待状态。
+	done, err := ToggleManualTodo(st, tdOverdue.ID, now.Add(2*time.Minute))
+	if err != nil || !done || tdOverdue.Waiting {
+		t.Fatalf("ToggleManualTodo(done) should clear Waiting: done=%v waiting=%v err=%v", done, tdOverdue.Waiting, err)
+	}
+	if _, err := ToggleManualTodoWaiting(st, tdOverdue.ID, now.Add(3*time.Minute)); err == nil {
+		t.Fatalf("expected error toggling waiting on completed todo")
+	}
+}
+
+func TestToggleManualInstanceWaitingAndLinkages(t *testing.T) {
+	loc := testLoc()
+	req := true
+	cfg := &config.Config{
+		SchemaVersion: 1,
+		Settings:      config.DefaultSettings(),
+		Holidays: map[string]config.YearHolidays{
+			"2026": {},
+		},
+		Tasks: []config.Task{
+			{
+				ID:                  "adhoc_archive",
+				Title:               "常规专项建档",
+				AutoCompleteOnSteps: true,
+				Schedule:            config.Schedule{Type: config.ScheduleTypeManualRecurring},
+				Steps: []config.Step{
+					{ID: "s1", Text: "阶段一", Required: &req},
+				},
+			},
+		},
+	}
+	st := NewEmptyState()
+	now := time.Date(2026, 12, 10, 10, 0, 0, 0, loc)
+
+	key1, err := CreateManualInstance(cfg, st, "2026-12", "adhoc_archive", "批次A", now)
+	if err != nil {
+		t.Fatalf("CreateManualInstance(1) failed: %v", err)
+	}
+	// 设已逾期日期 + 推迟时间，然后标为等待中。
+	if err := SetManualInstanceDueDate(st, "2026-12", key1, "2026-12-08", now); err != nil {
+		t.Fatalf("SetManualInstanceDueDate failed: %v", err)
+	}
+	if err := SnoozeInstance(st, "2026-12", key1, 5*time.Minute, now); err != nil {
+		t.Fatalf("SnoozeInstance failed: %v", err)
+	}
+
+	w, err := ToggleManualInstanceWaiting(st, "2026-12", key1, now)
+	if err != nil || !w {
+		t.Fatalf("ToggleManualInstanceWaiting = (%v, %v), want (true, nil)", w, err)
+	}
+
+	// 即使原已逾期且 Snooze 已到期，等待中的随来随办也不进 TodayFocus，不触发 Tick/Missed。
+	eval := NewRuleEvaluator(cfg)
+	checkAt := now.Add(10 * time.Minute)
+	mv := eval.Evaluate(checkAt, st)
+	if len(mv.TodayFocus) != 0 {
+		t.Fatalf("waiting manual instance must not enter TodayFocus, got %+v", mv.TodayFocus)
+	}
+	if len(mv.InProgress) != 1 || !mv.InProgress[0].Waiting || mv.InProgress[0].IsOverdue || mv.InProgress[0].IsDueToday {
+		t.Fatalf("waiting manual instance should stay in InProgress with Waiting=true and non-overdue: %+v", mv.InProgress)
+	}
+	planner := NewReminderPlanner()
+	if got := planner.EvaluateTick(cfg, st, checkAt); len(got) != 0 {
+		t.Fatalf("waiting manual instance must not trigger EvaluateTick, got %+v", got)
+	}
+	if got := planner.EvaluateMissed(cfg, st, checkAt, "boot-2"); len(got) != 0 {
+		t.Fatalf("waiting manual instance must not trigger EvaluateMissed, got %+v", got)
+	}
+
+	// 清空预约日期不改变 Waiting 状态；设置非空预约日期自动清空 Waiting。
+	if err := SetManualInstanceDueDate(st, "2026-12", key1, "", checkAt); err != nil {
+		t.Fatalf("clear due date failed: %v", err)
+	}
+	if !st.Months["2026-12"][key1].Waiting {
+		t.Fatalf("clearing due date should keep Waiting=true")
+	}
+	if err := SetManualInstanceDueDate(st, "2026-12", key1, "2026-12-20", checkAt); err != nil {
+		t.Fatalf("set future due date failed: %v", err)
+	}
+	if st.Months["2026-12"][key1].Waiting {
+		t.Fatalf("setting non-empty due date should clear Waiting")
+	}
+
+	// 手动完成自动清空 Waiting，且完成后拒绝切换 Waiting。
+	if _, err := ToggleManualInstanceWaiting(st, "2026-12", key1, checkAt); err != nil {
+		t.Fatalf("re-enable waiting failed: %v", err)
+	}
+	done, err := ToggleTaskDone(cfg, st, "2026-12", key1, checkAt)
+	if err != nil || !done || st.Months["2026-12"][key1].Waiting {
+		t.Fatalf("ToggleTaskDone should clear Waiting: done=%v waiting=%v err=%v", done, st.Months["2026-12"][key1].Waiting, err)
+	}
+	if _, err := ToggleManualInstanceWaiting(st, "2026-12", key1, checkAt); err == nil {
+		t.Fatalf("expected error toggling waiting on completed manual instance")
+	}
+
+	// ToggleStep 自动完成也自动清空 Waiting。
+	key2, err := CreateManualInstance(cfg, st, "2026-12", "adhoc_archive", "批次B", checkAt)
+	if err != nil {
+		t.Fatalf("CreateManualInstance(2) failed: %v", err)
+	}
+	if _, err := ToggleManualInstanceWaiting(st, "2026-12", key2, checkAt); err != nil {
+		t.Fatalf("waiting key2 failed: %v", err)
+	}
+	autoDone, err := ToggleStep(cfg, st, "2026-12", key2, "s1", checkAt)
+	if err != nil || !autoDone || st.Months["2026-12"][key2].Waiting {
+		t.Fatalf("ToggleStep auto-complete should clear Waiting: autoDone=%v waiting=%v err=%v", autoDone, st.Months["2026-12"][key2].Waiting, err)
+	}
+
+	// 已删实例拒绝补建并报错。
+	if err := DeleteManualInstance(st, "2026-12", key2, checkAt); err != nil {
+		t.Fatalf("DeleteManualInstance failed: %v", err)
+	}
+	if _, err := ToggleManualInstanceWaiting(st, "2026-12", key2, checkAt); err == nil {
+		t.Fatalf("expected error toggling waiting on deleted instance")
+	}
+	if _, exists := st.Months["2026-12"][key2]; exists {
+		t.Fatalf("deleted manual instance must not be resurrected by ToggleManualInstanceWaiting")
+	}
+}

@@ -776,6 +776,20 @@ func (w *StickyWindow) handleClick(x, y int32) {
 			}
 		}
 
+	case hitManualToggleWaiting:
+		snap, err := w.ctrl.ToggleManualInstanceWaiting(item.monthKey, item.instanceKey)
+		w.snap = snap
+		if err != nil {
+			w.showToast("切换等待状态失败："+err.Error(), true)
+		} else if isTaskWaitingInSnapshot(snap, item.monthKey, item.instanceKey) {
+			if w.popup != nil {
+				w.popup.DismissInstance(item.monthKey, item.instanceKey)
+			}
+			w.showToast("已设为等待中（不占胶囊提醒）", false)
+		} else {
+			w.showToast("已恢复办理", false)
+		}
+
 	case hitManualDelete:
 		snap, err := w.ctrl.DeleteManualInstance(item.monthKey, item.instanceKey)
 		w.snap = snap
@@ -795,7 +809,24 @@ func (w *StickyWindow) handleClick(x, y int32) {
 		if err != nil {
 			w.showToast("更新待办失败："+err.Error(), true)
 		} else {
+			if w.popup != nil && isTodoDoneInSnapshot(snap, item.todoID) {
+				w.popup.DismissTodo(item.todoID)
+			}
 			w.invalidate()
+		}
+
+	case hitTodoWaiting:
+		snap, err := w.ctrl.ToggleManualTodoWaiting(item.todoID)
+		w.snap = snap
+		if err != nil {
+			w.showToast("切换等待状态失败："+err.Error(), true)
+		} else if isTodoWaitingInSnapshot(snap, item.todoID) {
+			if w.popup != nil {
+				w.popup.DismissTodo(item.todoID)
+			}
+			w.showToast("已设为等待中（不占胶囊提醒）", false)
+		} else {
+			w.showToast("已恢复待办", false)
 		}
 
 	case hitTodoPin:
@@ -813,6 +844,9 @@ func (w *StickyWindow) handleClick(x, y int32) {
 		if err != nil {
 			w.showToast("删除失败："+err.Error(), true)
 		} else {
+			if w.popup != nil {
+				w.popup.DismissTodo(item.todoID)
+			}
 			w.showToast("已删除临时待办", false)
 		}
 
@@ -1678,6 +1712,42 @@ func isTaskDoneInSnapshot(snap ViewSnapshot, monthKey, instanceKey string) bool 
 	for _, it := range snap.MonthView.Completed {
 		if it.InstanceKey == instanceKey && (it.MonthKey == monthKey || it.SourceMonth == monthKey) {
 			return true
+		}
+	}
+	return false
+}
+
+func isTaskWaitingInSnapshot(snap ViewSnapshot, monthKey, instanceKey string) bool {
+	if snap.MonthView == nil {
+		return false
+	}
+	for _, it := range snap.MonthView.InProgress {
+		if it.InstanceKey == instanceKey && (it.MonthKey == monthKey || it.SourceMonth == monthKey) {
+			return it.Waiting
+		}
+	}
+	return false
+}
+
+func isTodoWaitingInSnapshot(snap ViewSnapshot, todoID string) bool {
+	if snap.MonthView == nil {
+		return false
+	}
+	for _, td := range snap.MonthView.ManualTodos {
+		if td.ID == todoID {
+			return !td.Done && td.Waiting
+		}
+	}
+	return false
+}
+
+func isTodoDoneInSnapshot(snap ViewSnapshot, todoID string) bool {
+	if snap.MonthView == nil {
+		return false
+	}
+	for _, td := range snap.MonthView.ManualTodos {
+		if td.ID == todoID {
+			return td.Done
 		}
 	}
 	return false

@@ -47,6 +47,7 @@ type TaskItemView struct {
 	Priority            string     `json:"priority,omitempty"`
 	ScheduleType        string     `json:"schedule_type,omitempty"`
 	Status              string     `json:"status"`
+	Waiting             bool       `json:"waiting,omitempty"`
 	Note                string     `json:"note,omitempty"`
 	Hint                string     `json:"hint,omitempty"`
 	RemindTime          string     `json:"remind_time,omitempty"`
@@ -104,6 +105,7 @@ type ManualTodoView struct {
 	Title       string  `json:"title"`
 	DueDate     *string `json:"due_date,omitempty"`
 	Done        bool    `json:"done"`
+	Waiting     bool    `json:"waiting,omitempty"`
 	Order       int     `json:"order"`
 	CreatedAt   string  `json:"created_at"`
 	CompletedAt *string `json:"completed_at,omitempty"`
@@ -390,6 +392,7 @@ func (e *RuleEvaluator) Evaluate(now time.Time, state *State) *MonthView {
 				Title:       td.Title,
 				DueDate:     td.DueDate,
 				Done:        td.Done,
+				Waiting:     td.Waiting,
 				Order:       td.Order,
 				CreatedAt:   td.CreatedAt,
 				CompletedAt: td.CompletedAt,
@@ -413,7 +416,7 @@ func (e *RuleEvaluator) Evaluate(now time.Time, state *State) *MonthView {
 
 			view.ManualTodos = append(view.ManualTodos, mv)
 
-			if !td.Done && (mv.IsOverdue || mv.IsDueToday) {
+			if !td.Done && !td.Waiting && (mv.IsOverdue || mv.IsDueToday) {
 				var remindAtPtr *time.Time
 				if dueDatePtr != nil {
 					if rt, err := today.AtTime(e.cfg.Settings.DefaultRemindTime, now.Location()); err == nil {
@@ -529,6 +532,12 @@ func classifyInstanceIntoView(view *MonthView, ev evaluatedInstance, today Date)
 		}
 
 	case config.ScheduleTypeManualRecurring:
+		if it.Waiting {
+			it.IsDueToday = false
+			it.IsOverdue = false
+			view.InProgress = append(view.InProgress, it)
+			return
+		}
 		if it.ScheduledDate == nil {
 			view.InProgress = append(view.InProgress, it)
 			return
@@ -915,6 +924,7 @@ func (e *RuleEvaluator) evaluateMonth(year int, month time.Month, now time.Time,
 				Priority:            priority,
 				ScheduleType:        config.ScheduleTypeManualRecurring,
 				Status:              status,
+				Waiting:             prog.Waiting,
 				Note:                prog.Note,
 				Hint:                hint,
 				RemindTime:          remindTime,
@@ -940,6 +950,7 @@ func (e *RuleEvaluator) evaluateMonth(year int, month time.Month, now time.Time,
 
 func buildBaseTaskItem(monthKey string, year int, month time.Month, instanceKey string, task config.Task, prog *TaskProgress, remindTime string) TaskItemView {
 	status := StatusPending
+	var waiting bool
 	var note string
 	var completedAt, snoozedUntil, mutedDate *string
 	var stepsDone []string
@@ -949,6 +960,7 @@ func buildBaseTaskItem(monthKey string, year int, month time.Month, instanceKey 
 		if prog.Status != "" {
 			status = prog.Status
 		}
+		waiting = prog.Waiting
 		note = prog.Note
 		completedAt = prog.CompletedAt
 		snoozedUntil = prog.SnoozedUntil
@@ -967,6 +979,7 @@ func buildBaseTaskItem(monthKey string, year int, month time.Month, instanceKey 
 		Priority:            task.EffectivePriority(),
 		ScheduleType:        task.Schedule.Type,
 		Status:              status,
+		Waiting:             waiting,
 		Note:                note,
 		Hint:                task.Hint,
 		RemindTime:          remindTime,

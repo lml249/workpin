@@ -109,7 +109,10 @@ func FormatTaskMeta(item core.TaskItemView) (string, TaskMetaTone) {
 		}
 		tone = TaskMetaToneSuccess
 	} else if item.ScheduleType == config.ScheduleTypeManualRecurring {
-		if item.ScheduledDate != nil && !item.IsOverdue && !item.IsDueToday {
+		if item.Waiting {
+			parts = append(parts, "等待中")
+			tone = TaskMetaToneWarn
+		} else if item.ScheduledDate != nil && !item.IsOverdue && !item.IsDueToday {
 			parts = append(parts, "待 "+item.ScheduledDate.String()[5:]+" 提醒")
 			tone = TaskMetaToneAccent
 			dateHandled = true
@@ -185,9 +188,50 @@ func ShouldShowTemplateEdit(templateOpen, sectionCollapsed, edgeCollapsed, edgeA
 	return inputRect.Top >= viewport.Top && inputRect.Bottom <= viewport.Bottom
 }
 
+// IsManualInstanceDeferredWaiting 判断一条随来随办实例是否属于免打扰「等待中」态：
+// 未完成且（手动标记等待中，或已预约未来提醒日且尚未到期）。
+func IsManualInstanceDeferredWaiting(item core.TaskItemView) bool {
+	if item.Status == core.StatusDone || item.ScheduleType != config.ScheduleTypeManualRecurring {
+		return false
+	}
+	if item.Waiting {
+		return true
+	}
+	return item.ScheduledDate != nil && !item.IsDueToday && !item.IsOverdue
+}
+
+// PartitionWaitingItems 将 MonthView 中的进行中任务与临时待办按「当前干活区 / 等待中区」严格分流，
+// 确保主贴纸界面分区与贴边 4 格胶囊红/黄格计数 100% 一致。
+func PartitionWaitingItems(mv *core.MonthView) (
+	activeInProgress []core.TaskItemView,
+	waitingTasks []core.TaskItemView,
+	activeTodos []core.ManualTodoView,
+	waitingTodos []core.ManualTodoView,
+) {
+	if mv == nil {
+		return nil, nil, nil, nil
+	}
+	for _, it := range mv.InProgress {
+		if IsManualInstanceDeferredWaiting(it) {
+			waitingTasks = append(waitingTasks, it)
+		} else {
+			activeInProgress = append(activeInProgress, it)
+		}
+	}
+	for _, td := range mv.ManualTodos {
+		if !td.Done && td.Waiting {
+			waitingTodos = append(waitingTodos, td)
+		} else {
+			activeTodos = append(activeTodos, td)
+		}
+	}
+	return activeInProgress, waitingTasks, activeTodos, waitingTodos
+}
+
 // CountEdgeStripTasks 统计贴边 4 格短条所需的今日待处理数（红格）与本月进行中数（黄格）。
-// 红格合并 TodayFocus 未完成项与未完成临时待办（ManualTodos，与 TodayFocus 中到期/逾期临时待办按 TodoID 去重）；
-// 黄格统计 InProgress 未完成项；不计入 PrevMonthUnfinished、Upcoming、WaitingDeps、Completed。
+// 红格合并 TodayFocus 未完成非等待项与未完成非等待临时待办（ManualTodos，与 TodayFocus 中到期/逾期临时待办按 TodoID 去重）；
+// 黄格统计 InProgress 未完成且非免打扰等待态（非等待中、非预约未来日期的随来随办）项；
+// 凡归入「等待中」分区的项均既不占红格也不占黄格，且不计入 PrevMonthUnfinished、Upcoming、WaitingDeps、Completed。
 func CountEdgeStripTasks(mv *core.MonthView) (todayPending, inProgress int) {
 	if mv == nil {
 		return 0, 0
@@ -195,7 +239,7 @@ func CountEdgeStripTasks(mv *core.MonthView) (todayPending, inProgress int) {
 
 	var seenTodoIDs map[string]struct{}
 	for _, it := range mv.TodayFocus {
-		if it.Status == core.StatusDone {
+		if it.Status == core.StatusDone || it.Waiting {
 			continue
 		}
 		todayPending++
@@ -208,7 +252,7 @@ func CountEdgeStripTasks(mv *core.MonthView) (todayPending, inProgress int) {
 	}
 
 	for _, td := range mv.ManualTodos {
-		if td.Done {
+		if td.Done || td.Waiting {
 			continue
 		}
 		if td.ID != "" {
@@ -222,9 +266,10 @@ func CountEdgeStripTasks(mv *core.MonthView) (todayPending, inProgress int) {
 	}
 
 	for _, it := range mv.InProgress {
-		if it.Status != core.StatusDone {
-			inProgress++
+		if it.Status == core.StatusDone || IsManualInstanceDeferredWaiting(it) {
+			continue
 		}
+		inProgress++
 	}
 
 	return todayPending, inProgress

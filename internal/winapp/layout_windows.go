@@ -33,8 +33,10 @@ const (
 	hitTaskSnooze2h
 	hitTaskMuteToday
 	hitManualSetDueDate
+	hitManualToggleWaiting
 	hitManualDelete
 	hitTodoToggle
+	hitTodoWaiting
 	hitTodoPin
 	hitTodoDelete
 	hitInputSubmit
@@ -660,17 +662,19 @@ func (r *viewRenderer) drawBody(viewport RECT) (int32, int32) {
 		}
 		y += r.s(6)
 
+		activeInProgress, waitingTasks, activeTodos, waitingTodos := PartitionWaitingItems(mv)
+
 		// 2. 本月周期进行中（顶部带「+ 随来随办」模板快捷展开条）
-		y = r.drawSectionHeader(left, right, y, "in_progress", "本月周期进行中", len(mv.InProgress), ColAccentPrimary)
+		y = r.drawSectionHeader(left, right, y, "in_progress", "本月周期进行中", len(activeInProgress), ColAccentPrimary)
 		if !r.isSectionCollapsed("in_progress") {
 			if len(mv.Templates) > 0 {
 				y = r.drawTemplateDrawer(left, right, y, mv.Templates)
 				y += r.s(6)
 			}
-			if len(mv.InProgress) == 0 {
+			if len(activeInProgress) == 0 {
 				y = r.drawEmptyHint(left, right, y, "本月暂无进行中的周期任务")
 			} else {
-				for _, item := range mv.InProgress {
+				for _, item := range activeInProgress {
 					y = r.drawTaskCard(left, right, y, item, false)
 					y += r.s(6)
 				}
@@ -679,12 +683,31 @@ func (r *viewRenderer) drawBody(viewport RECT) (int32, int32) {
 		y += r.s(6)
 
 		// 3. 临时待办
-		y = r.drawSectionHeader(left, right, y, "todos", "临时待办", len(mv.ManualTodos), ColTextPrimary)
+		y = r.drawSectionHeader(left, right, y, "todos", "临时待办", len(activeTodos), ColTextPrimary)
 		if !r.isSectionCollapsed("todos") {
-			if len(mv.ManualTodos) == 0 {
+			if len(activeTodos) == 0 {
 				y = r.drawEmptyHint(left, right, y, "在下方输入框输入内容并回车添加")
 			} else {
-				for _, td := range mv.ManualTodos {
+				for _, td := range activeTodos {
+					y = r.drawManualTodoRow(left, right, y, td)
+					y += r.s(5)
+				}
+			}
+		}
+		y += r.s(6)
+
+		// 3.5 等待中（手动标为等待中，或已预约未来提醒日的随来随办；不占胶囊红/黄格）
+		waitingTotal := len(waitingTasks) + len(waitingTodos)
+		y = r.drawSectionHeader(left, right, y, "deferred_waiting", "等待中", waitingTotal, ColWarnText)
+		if !r.isSectionCollapsed("deferred_waiting") {
+			if waitingTotal == 0 {
+				y = r.drawEmptyHint(left, right, y, "暂无等待中的事项（点击「等」或预约未来提醒日将归入此处）")
+			} else {
+				for _, item := range waitingTasks {
+					y = r.drawTaskCard(left, right, y, item, false)
+					y += r.s(6)
+				}
+				for _, td := range waitingTodos {
 					y = r.drawManualTodoRow(left, right, y, td)
 					y += r.s(5)
 				}
@@ -1009,6 +1032,7 @@ func (r *viewRenderer) drawTaskCard(left, right, y int32, item core.TaskItemView
 			ID:         item.TodoID,
 			Title:      item.Title,
 			Done:       item.Status == core.StatusDone,
+			Waiting:    item.Waiting,
 			IsDueToday: item.IsDueToday,
 			IsOverdue:  item.IsOverdue,
 		}
@@ -1068,10 +1092,12 @@ func (r *viewRenderer) drawTaskCard(left, right, y int32, item core.TaskItemView
 	}
 	DrawRoundRect(r.hdc, r.theme, cardRc, r.s(6), bg, true, border, BorderWidth(r.dpi))
 
-	// 左侧语义装饰条（红边条：逾期/今日重点；蓝边条：进行中；绿边条：已完成）
+	// 左侧语义装饰条（红边条：逾期/今日重点；琥珀条：等待中/待前置；蓝边条：进行中；绿边条：已完成）
 	stripeCol := ColAccentPrimary
 	if isDone {
 		stripeCol = ColSuccessSolid
+	} else if item.Waiting {
+		stripeCol = ColWarnSolid
 	} else if item.IsOverdue || inTodayFocus {
 		stripeCol = ColDangerSolid
 	} else if item.WaitingReason != "" {
@@ -1234,6 +1260,7 @@ func (r *viewRenderer) drawTaskCard(left, right, y int32, item core.TaskItemView
 		label   string
 		kind    hitKind
 		primary bool
+		warn    bool
 		arg     string
 	}
 
@@ -1262,14 +1289,25 @@ func (r *viewRenderer) drawTaskCard(left, right, y int32, item core.TaskItemView
 			bx += w + btnGap
 		}
 	} else {
-		// 随来随办操作行 1：完成/撤销完成 + （到期/逾期时：推迟 1h / 今日不再提示）+ 删除
+		// 随来随办操作行 1：完成/撤销完成 + 等待中 + （到期/逾期时：推迟 1h / 今日静默）+ 删除
 		row1 := []cardAction{
 			{label: doneLbl, kind: hitTaskDone, primary: !isDone},
+		}
+		if !isDone {
+			waitLbl := "等待中"
+			if item.Waiting {
+				waitLbl = "✓ 等待中"
+			}
+			row1 = append(row1, cardAction{
+				label: waitLbl,
+				kind:  hitManualToggleWaiting,
+				warn:  item.Waiting,
+			})
 		}
 		if !isDone && (item.IsDueToday || item.IsOverdue) {
 			row1 = append(row1,
 				cardAction{label: "推迟 1h", kind: hitTaskSnooze1h},
-				cardAction{label: "今日不再提示", kind: hitTaskMuteToday},
+				cardAction{label: "今日静默", kind: hitTaskMuteToday},
 			)
 		}
 		row1 = append(row1, cardAction{label: "删除", kind: hitManualDelete})
@@ -1288,7 +1326,11 @@ func (r *viewRenderer) drawTaskCard(left, right, y int32, item core.TaskItemView
 				instanceKey: item.InstanceKey,
 				title:       displayTitle,
 			})
-			r.drawMiniButton(aRc, act.label, r.isHovered(aIdx), act.primary)
+			if act.warn {
+				r.drawWarnMiniButton(aRc, act.label, r.isHovered(aIdx))
+			} else {
+				r.drawMiniButton(aRc, act.label, r.isHovered(aIdx), act.primary)
+			}
 			bx += w + btnGap
 		}
 
@@ -1380,8 +1422,19 @@ func (r *viewRenderer) drawMiniButton(rc RECT, label string, hovered bool, prima
 	DrawTextInRect(r.hdc, label, rc, r.theme.FontCaption, txtCol, DT_CENTER|DT_VCENTER|DT_SINGLELINE)
 }
 
+func (r *viewRenderer) drawWarnMiniButton(rc RECT, label string, hovered bool) {
+	fill := ColWarnSoft
+	border := ColWarnBorder
+	txtCol := ColWarnText
+	if hovered {
+		fill = ColBgCardHover
+	}
+	DrawRoundRect(r.hdc, r.theme, rc, r.s(4), fill, true, border, BorderWidth(r.dpi))
+	DrawTextInRect(r.hdc, label, rc, r.theme.FontCaption, txtCol, DT_CENTER|DT_VCENTER|DT_SINGLELINE)
+}
+
 func (r *viewRenderer) drawManualTodoRow(left, right, y int32, td core.ManualTodoView) int32 {
-	hasMeta := (td.DueDate != nil && *td.DueDate != "") || (td.FromMonth != nil && *td.FromMonth != "")
+	hasMeta := (td.DueDate != nil && *td.DueDate != "") || (td.FromMonth != nil && *td.FromMonth != "") || (td.Waiting && !td.Done)
 	rowH := r.s(30)
 	if hasMeta {
 		rowH = r.s(38)
@@ -1389,7 +1442,10 @@ func (r *viewRenderer) drawManualTodoRow(left, right, y int32, td core.ManualTod
 	rc := RECT{Left: left, Top: y, Right: right, Bottom: y + rowH}
 	DrawRoundRect(r.hdc, r.theme, rc, r.s(5), ColBgCard, true, ColBorderCard, BorderWidth(r.dpi))
 
-	if td.IsOverdue && !td.Done {
+	if !td.Done && td.Waiting {
+		stripe := RECT{Left: rc.Left + r.s(1), Top: rc.Top + r.s(4), Right: rc.Left + r.s(4), Bottom: rc.Bottom - r.s(4)}
+		FillRectColor(r.hdc, r.theme, stripe, ColWarnSolid)
+	} else if td.IsOverdue && !td.Done {
 		stripe := RECT{Left: rc.Left + r.s(1), Top: rc.Top + r.s(4), Right: rc.Left + r.s(4), Bottom: rc.Bottom - r.s(4)}
 		FillRectColor(r.hdc, r.theme, stripe, ColDangerSolid)
 	}
@@ -1401,7 +1457,7 @@ func (r *viewRenderer) drawManualTodoRow(left, right, y int32, td core.ManualTod
 	r.addHit(hitItem{rect: cbHit, kind: hitTodoToggle, todoID: td.ID, title: td.Title})
 	DrawIconCheckbox(r.hdc, r.theme, cbRc.Left, cbRc.Top, td.Done, ColSuccessSolid, r.dpi)
 
-	// 右侧操作按钮：删除、置顶
+	// 右侧操作按钮：删除、置顶、（未完成时）等待中「等」
 	actSize := r.s(22)
 	delRc := RECT{Left: rc.Right - r.s(6) - actSize, Top: rc.Top + (rowH-actSize)/2, Right: rc.Right - r.s(6), Bottom: rc.Top + (rowH+actSize)/2}
 	delIdx := r.addHit(hitItem{rect: delRc, kind: hitTodoDelete, todoID: td.ID, title: td.Title})
@@ -1417,21 +1473,42 @@ func (r *viewRenderer) drawManualTodoRow(left, right, y int32, td core.ManualTod
 	}
 	DrawIconPinTop(r.hdc, r.theme, pinRc.Left+(actSize-r.s(12))/2, pinRc.Top+(actSize-r.s(12))/2, false, ColTextMuted, r.dpi)
 
+	rightEdge := pinRc.Left - r.s(6)
+	if !td.Done {
+		waitRc := RECT{Left: pinRc.Left - r.s(3) - actSize, Top: pinRc.Top, Right: pinRc.Left - r.s(3), Bottom: pinRc.Bottom}
+		waitIdx := r.addHit(hitItem{rect: waitRc, kind: hitTodoWaiting, todoID: td.ID, title: td.Title})
+		waitTxtCol := ColTextMuted
+		if td.Waiting {
+			DrawRoundRect(r.hdc, r.theme, waitRc, r.s(4), ColWarnSoft, true, ColWarnBorder, BorderWidth(r.dpi))
+			waitTxtCol = ColWarnText
+		} else if r.isHovered(waitIdx) {
+			DrawRoundRect(r.hdc, r.theme, waitRc, r.s(4), ColWarnSoft, false, 0, 0)
+			waitTxtCol = ColWarnText
+		}
+		DrawTextInRect(r.hdc, "等", waitRc, r.theme.FontCaption, waitTxtCol, DT_CENTER|DT_VCENTER|DT_SINGLELINE)
+		rightEdge = waitRc.Left - r.s(6)
+	}
+
 	// 文本区域
 	txtFont := r.theme.FontBody
 	txtCol := ColTextPrimary
 	if td.Done {
 		txtFont = r.theme.FontBodyStrike
 		txtCol = ColTextDisabled
+	} else if td.Waiting {
+		txtCol = ColTextSecondary
 	}
 	if !hasMeta {
-		tRc := RECT{Left: cbRc.Right + r.s(8), Top: rc.Top, Right: pinRc.Left - r.s(6), Bottom: rc.Bottom}
+		tRc := RECT{Left: cbRc.Right + r.s(8), Top: rc.Top, Right: rightEdge, Bottom: rc.Bottom}
 		DrawTextInRect(r.hdc, td.Title, tRc, txtFont, txtCol, DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS)
 	} else {
-		tRc := RECT{Left: cbRc.Right + r.s(8), Top: rc.Top + r.s(4), Right: pinRc.Left - r.s(6), Bottom: rc.Top + r.s(20)}
+		tRc := RECT{Left: cbRc.Right + r.s(8), Top: rc.Top + r.s(4), Right: rightEdge, Bottom: rc.Top + r.s(20)}
 		DrawTextInRect(r.hdc, td.Title, tRc, txtFont, txtCol, DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS)
 
 		var badges []string
+		if !td.Done && td.Waiting {
+			badges = append(badges, "等待中")
+		}
 		if td.FromMonth != nil && *td.FromMonth != "" {
 			badges = append(badges, "转自 "+*td.FromMonth)
 		}
@@ -1439,12 +1516,14 @@ func (r *viewRenderer) drawManualTodoRow(left, right, y int32, td core.ManualTod
 			badges = append(badges, "截止 "+*td.DueDate)
 		}
 		bCol := ColTextMuted
-		if td.IsOverdue && !td.Done {
+		if !td.Done && td.Waiting {
+			bCol = ColWarnText
+		} else if td.IsOverdue && !td.Done {
 			bCol = ColDangerText
 		} else if td.IsDueToday && !td.Done {
 			bCol = ColWarnText
 		}
-		mRc := RECT{Left: cbRc.Right + r.s(8), Top: rc.Top + r.s(20), Right: pinRc.Left - r.s(6), Bottom: rc.Bottom - r.s(2)}
+		mRc := RECT{Left: cbRc.Right + r.s(8), Top: rc.Top + r.s(20), Right: rightEdge, Bottom: rc.Bottom - r.s(2)}
 		DrawTextInRect(r.hdc, strings.Join(badges, " · "), mRc, r.theme.FontCaption, bCol, DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS)
 	}
 

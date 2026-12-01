@@ -686,3 +686,80 @@ func TestControllerManualInstanceDueDateAndDeletePersistence(t *testing.T) {
 		t.Fatalf("重开后再次新建 key = %q, want adhoc_archive@2（不得复用已删除序号）", instKey2)
 	}
 }
+
+func TestControllerWaitingStatePersistence(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfgJSON := `{
+  "schema_version": 1,
+  "settings": {
+    "default_remind_time": "09:30",
+    "startup_missed_reminder": true
+  },
+  "holidays": {
+    "2026": {"off_days": [], "work_days": []}
+  },
+  "tasks": [
+    {
+      "id": "adhoc_archive",
+      "title": "常规专项建档",
+      "schedule": {"type": "manual_recurring"}
+    }
+  ]
+}`
+	writeTestFile(t, cfgPath, cfgJSON)
+
+	curNow := time.Date(2026, 12, 10, 10, 0, 0, 0, time.Local)
+	nowFn := func() time.Time { return curNow }
+
+	ctrl, err := OpenController(dir, nowFn)
+	if err != nil {
+		t.Fatalf("OpenController 失败: %v", err)
+	}
+
+	td, _, err := ctrl.AddManualTodo("等待外部反馈的事项", nil)
+	if err != nil {
+		t.Fatalf("AddManualTodo 失败: %v", err)
+	}
+	instKey, _, err := ctrl.CreateManualInstance("adhoc_archive", "批次A")
+	if err != nil {
+		t.Fatalf("CreateManualInstance 失败: %v", err)
+	}
+
+	snap1, err := ctrl.ToggleManualTodoWaiting(td.ID)
+	if err != nil {
+		t.Fatalf("ToggleManualTodoWaiting 失败: %v", err)
+	}
+	if len(snap1.MonthView.ManualTodos) != 1 || !snap1.MonthView.ManualTodos[0].Waiting {
+		t.Fatalf("临时待办 Waiting 状态未生效: %+v", snap1.MonthView.ManualTodos)
+	}
+
+	snap2, err := ctrl.ToggleManualInstanceWaiting("2026-12", instKey)
+	if err != nil {
+		t.Fatalf("ToggleManualInstanceWaiting 失败: %v", err)
+	}
+	if len(snap2.MonthView.InProgress) != 1 || !snap2.MonthView.InProgress[0].Waiting {
+		t.Fatalf("随来随办 Waiting 状态未生效: %+v", snap2.MonthView.InProgress)
+	}
+	if err := ctrl.Close(); err != nil {
+		t.Fatalf("Close 失败: %v", err)
+	}
+
+	// 重开控制器验证 Waiting 状态持久化恢复。
+	ctrl2, err := OpenController(dir, nowFn)
+	if err != nil {
+		t.Fatalf("reopen OpenController 失败: %v", err)
+	}
+	defer ctrl2.Close()
+
+	reopenSnap := ctrl2.Snapshot()
+	if len(reopenSnap.MonthView.ManualTodos) != 1 || !reopenSnap.MonthView.ManualTodos[0].Waiting {
+		t.Fatalf("重开后临时待办 Waiting 状态丢失: %+v", reopenSnap.MonthView.ManualTodos)
+	}
+	if len(reopenSnap.MonthView.InProgress) != 1 || !reopenSnap.MonthView.InProgress[0].Waiting {
+		t.Fatalf("重开后随来随办 Waiting 状态丢失: %+v", reopenSnap.MonthView.InProgress)
+	}
+	if tp, ip := CountEdgeStripTasks(reopenSnap.MonthView); tp != 0 || ip != 0 {
+		t.Fatalf("等待中事项重开后仍应不占红/黄格: got (%d, %d), want (0, 0)", tp, ip)
+	}
+}

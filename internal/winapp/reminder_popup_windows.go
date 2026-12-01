@@ -218,6 +218,60 @@ func (p *ReminderPopupWindow) DismissInstance(monthKey, instanceKey string) {
 	_, _, _ = procInvalidateRect.Call(p.hwnd, 0, 0)
 }
 
+// DismissTodo 从当前提醒浮窗移除已完成、已删除或已设为等待中的临时待办条目。
+func (p *ReminderPopupWindow) DismissTodo(todoID string) {
+	if p == nil || len(p.items) == 0 || todoID == "" {
+		return
+	}
+	filtered := make([]core.ReminderItem, 0, len(p.items))
+	removed := false
+	for _, it := range p.items {
+		if it.Kind == core.ItemKindTodo && it.TodoID == todoID {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, it)
+	}
+	if !removed {
+		return
+	}
+	if len(filtered) == 0 {
+		p.items = nil
+		p.isSummary = false
+		p.hoverIdx = -1
+		p.Hide()
+		return
+	}
+	p.items = filtered
+	p.isSummary = len(filtered) > 1
+	p.hoverIdx = -1
+	if p.hwnd == 0 {
+		return
+	}
+	visible, _, _ := procIsWindowVisible.Call(p.hwnd)
+	if visible == 0 {
+		return
+	}
+	width := int32(Scale(popupLogicalWidth, p.dpi))
+	height := p.computeHeightPx()
+	work := WorkRect{Left: 0, Top: 0, Right: 1366, Bottom: 728}
+	if p.owner != nil {
+		work = p.owner.currentWorkRect()
+	}
+	margin := int32(Scale(16, p.dpi))
+	x := work.Right - width - margin
+	y := work.Bottom - height - margin
+	clamped := ClampFloatingRect(work, x, y, width, height)
+	_, _, _ = procSetWindowPos.Call(
+		p.hwnd,
+		HWND_TOPMOST,
+		uintptr(clamped.Left), uintptr(clamped.Top),
+		uintptr(clamped.Width()), uintptr(clamped.Height()),
+		SWP_NOACTIVATE,
+	)
+	_, _, _ = procInvalidateRect.Call(p.hwnd, 0, 0)
+}
+
 // Destroy 销毁浮窗并释放全部 GDI 资源。
 func (p *ReminderPopupWindow) Destroy() {
 	if p == nil {
