@@ -21,6 +21,7 @@ import (
 const (
 	stickyWindowClassName = "WorkPinStickyWindowClass"
 	editControlID         = 1001
+	tplEditControlID      = 1002
 
 	timerToastID           = 1
 	timerEdgeHideID        = 2
@@ -51,19 +52,24 @@ type StickyWindow struct {
 	guard               *SingleInstanceGuard
 	autoStartLaunch     bool
 	autoStartOverridden bool
-	hwnd                uintptr
-	editHwnd            uintptr
-	origEditProc        uintptr
-	dpi                 uint32
-	theme               *GDITheme
-	backBuf             *BackBuffer
-	animSnap            *BackBuffer
-	tray                *TrayIcon
-	popup               *ReminderPopupWindow
-	ui                  *uiRuntimeState
-	snap                ViewSnapshot
-	layout              layoutResult
-	lastEditRect        RECT
+	hwnd                    uintptr
+	editHwnd                uintptr
+	origEditProc            uintptr
+	tplEditHwnd             uintptr
+	origTplEditProc         uintptr
+	dpi                     uint32
+	theme                   *GDITheme
+	backBuf                 *BackBuffer
+	animSnap                *BackBuffer
+	tray                    *TrayIcon
+	popup                   *ReminderPopupWindow
+	ui                      *uiRuntimeState
+	snap                    ViewSnapshot
+	layout                  layoutResult
+	lastEditRect            RECT
+	lastTplEditRect         RECT
+	tplEditVisible          bool
+	focusTplEditOnNextPaint bool
 	trackingLeave       bool
 	imeComposing        bool
 	menuOpen            bool
@@ -176,6 +182,7 @@ func (w *StickyWindow) RunWithOptions(ctrl *Controller, guard *SingleInstanceGua
 	}
 
 	w.createEditControl()
+	w.createTemplateEditControl()
 	w.popup = NewReminderPopupWindow(w)
 
 	// 初始化系统托盘图标
@@ -382,6 +389,90 @@ func (w *StickyWindow) createEditControl() {
 	w.origEditProc = orig
 }
 
+func (w *StickyWindow) createTemplateEditControl() {
+	editHwnd, _, _ := procCreateWindowExW.Call(
+		0,
+		uintptr(unsafe.Pointer(utf16Ptr("EDIT"))),
+		0,
+		WS_CHILD|ES_LEFT|ES_AUTOHSCROLL,
+		0, 0, 100, 20,
+		w.hwnd,
+		tplEditControlID,
+		getModuleHandle(),
+		0,
+	)
+	if editHwnd == 0 {
+		return
+	}
+	w.tplEditHwnd = editHwnd
+	w.tplEditVisible = false
+	registerEdit(editHwnd, w)
+
+	_, _, _ = procSendMessageW.Call(editHwnd, WM_SETFONT, w.theme.FontBody, 1)
+	cue := utf16Ptr("输入备注或批次号（可选），回车新建...")
+	_, _, _ = procSendMessageW.Call(editHwnd, EM_SETCUEBANNER, 0, uintptr(unsafe.Pointer(cue)))
+	_, _, _ = procSendMessageW.Call(editHwnd, EM_SETMARGINS, EC_LEFTMARGIN|EC_RIGHTMARGIN, 0)
+
+	orig, _, _ := procSetWindowLongPtrW.Call(editHwnd, GWLP_WNDPROC, editSubclassPtr)
+	w.origTplEditProc = orig
+}
+
+func (w *StickyWindow) hideTemplateEdit() {
+	if w.tplEditHwnd == 0 {
+		return
+	}
+	focusHwnd, _, _ := procGetFocus.Call()
+	if focusHwnd == w.tplEditHwnd {
+		_, _, _ = procSetFocus.Call(w.hwnd)
+		w.ui.tplInputFocused = false
+		w.imeComposing = false
+	}
+	if w.tplEditVisible {
+		_, _, _ = procShowWindow.Call(w.tplEditHwnd, SW_HIDE)
+		w.tplEditVisible = false
+	}
+	w.focusTplEditOnNextPaint = false
+}
+
+func (w *StickyWindow) syncTemplateEditPosition(rc RECT, viewport RECT) {
+	if w.tplEditHwnd == 0 {
+		return
+	}
+	secCollapsed := w.ui != nil && w.ui.collapsedSec["in_progress"]
+	shouldShow := ShouldShowTemplateEdit(
+		w.ui != nil && w.ui.templateOpen,
+		secCollapsed,
+		w.ui != nil && w.ui.edgeCollapsed,
+		w.edgeAnimActive,
+		WorkRect{Left: rc.Left, Top: rc.Top, Right: rc.Right, Bottom: rc.Bottom},
+		WorkRect{Left: viewport.Left, Top: viewport.Top, Right: viewport.Right, Bottom: viewport.Bottom},
+	)
+	if !shouldShow {
+		w.hideTemplateEdit()
+		return
+	}
+
+	if rc != w.lastTplEditRect {
+		w.lastTplEditRect = rc
+		_, _, _ = procMoveWindow.Call(
+			w.tplEditHwnd,
+			uintptr(rc.Left),
+			uintptr(rc.Top),
+			uintptr(max32(1, rc.Width())),
+			uintptr(max32(1, rc.Height())),
+			1,
+		)
+	}
+	if !w.tplEditVisible {
+		_, _, _ = procShowWindow.Call(w.tplEditHwnd, SW_SHOW)
+		w.tplEditVisible = true
+	}
+	if w.focusTplEditOnNextPaint {
+		w.focusTplEditOnNextPaint = false
+		_, _, _ = procSetFocus.Call(w.tplEditHwnd)
+	}
+}
+
 func (w *StickyWindow) syncEditPosition(rc RECT) {
 	if w.editHwnd == 0 {
 		return
@@ -440,6 +531,49 @@ func (w *StickyWindow) submitManualTodo() {
 	setWindowText(w.editHwnd, "")
 	w.ui.collapsedSec["todos"] = false
 	w.showToast("已添加临时待办", false)
+}
+
+func (w *StickyWindow) resolveSelectedTemplate() (core.TemplateView, bool) {
+	if w.snap.MonthView == nil || len(w.snap.MonthView.Templates) == 0 {
+		return core.TemplateView{}, false
+	}
+	templates := w.snap.MonthView.Templates
+	if w.ui != nil && w.ui.tplSelectedTaskID != "" {
+		for _, tpl := range templates {
+			if tpl.TaskID == w.ui.tplSelectedTaskID {
+				return tpl, true
+			}
+		}
+	}
+	if w.ui != nil {
+		w.ui.tplSelectedTaskID = templates[0].TaskID
+	}
+	return templates[0], true
+}
+
+func (w *StickyWindow) submitManualInstance() {
+	tpl, ok := w.resolveSelectedTemplate()
+	if !ok {
+		w.showToast("暂无可用随来随办模板", true)
+		return
+	}
+	note := ""
+	if w.tplEditHwnd != 0 {
+		note = strings.TrimSpace(getWindowText(w.tplEditHwnd))
+	}
+	createdKey, snap, err := w.ctrl.CreateManualInstance(tpl.TaskID, note)
+	w.snap = snap
+	if err != nil {
+		w.showToast("新建实例失败："+err.Error(), true)
+		return
+	}
+	if w.tplEditHwnd != 0 {
+		setWindowText(w.tplEditHwnd, "")
+	}
+	w.ui.templateOpen = false
+	w.hideTemplateEdit()
+	w.ui.expandedTasks[taskStateKey(snap.MonthKey, createdKey)] = true
+	w.showToast("已新建："+core.FormatTaskDisplayTitle(tpl.Title, note), false)
 }
 
 func (w *StickyWindow) hitTest(x, y int32) int {
@@ -527,18 +661,23 @@ func (w *StickyWindow) handleClick(x, y int32) {
 
 	case hitTemplateDrawerToggle:
 		w.ui.templateOpen = !w.ui.templateOpen
+		if w.ui.templateOpen {
+			_, _ = w.resolveSelectedTemplate()
+			w.focusTplEditOnNextPaint = true
+		} else {
+			w.hideTemplateEdit()
+		}
+		w.invalidate()
+
+	case hitTemplateSelect:
+		w.ui.tplSelectedTaskID = item.taskID
 		w.invalidate()
 
 	case hitTemplateCreate:
-		createdKey, snap, err := w.ctrl.CreateManualInstance(item.taskID, "")
-		w.snap = snap
-		if err != nil {
-			w.showToast("新建实例失败："+err.Error(), true)
-		} else {
-			w.ui.templateOpen = false
-			w.ui.expandedTasks[taskStateKey(snap.MonthKey, createdKey)] = true
-			w.showToast("已新建："+item.title, false)
+		if item.taskID != "" {
+			w.ui.tplSelectedTaskID = item.taskID
 		}
+		w.submitManualInstance()
 
 	case hitTaskToggleExpand:
 		k := taskStateKey(item.monthKey, item.instanceKey)
@@ -551,6 +690,9 @@ func (w *StickyWindow) handleClick(x, y int32) {
 		if err != nil {
 			w.showToast("操作失败："+err.Error(), true)
 		} else {
+			if w.popup != nil && isTaskDoneInSnapshot(snap, item.monthKey, item.instanceKey) {
+				w.popup.DismissInstance(item.monthKey, item.instanceKey)
+			}
 			w.invalidate()
 		}
 
@@ -560,6 +702,9 @@ func (w *StickyWindow) handleClick(x, y int32) {
 		if err != nil {
 			w.showToast("更新步骤失败："+err.Error(), true)
 		} else {
+			if w.popup != nil && isTaskDoneInSnapshot(snap, item.monthKey, item.instanceKey) {
+				w.popup.DismissInstance(item.monthKey, item.instanceKey)
+			}
 			w.invalidate()
 		}
 
@@ -613,6 +758,35 @@ func (w *StickyWindow) handleClick(x, y int32) {
 			w.showToast("操作失败："+err.Error(), true)
 		} else {
 			w.showToast("今日不再提示该任务", false)
+		}
+
+	case hitManualSetDueDate:
+		snap, err := w.ctrl.SetManualInstanceDueDate(item.monthKey, item.instanceKey, item.label)
+		w.snap = snap
+		if err != nil {
+			w.showToast("设置提醒失败："+err.Error(), true)
+		} else {
+			if w.popup != nil {
+				w.popup.DismissInstance(item.monthKey, item.instanceKey)
+			}
+			if strings.TrimSpace(item.label) == "" {
+				w.showToast("已清除预约提醒", false)
+			} else {
+				w.showToast("已设提醒："+item.label+"（到期将自动提醒）", false)
+			}
+		}
+
+	case hitManualDelete:
+		snap, err := w.ctrl.DeleteManualInstance(item.monthKey, item.instanceKey)
+		w.snap = snap
+		if err != nil {
+			w.showToast("删除失败："+err.Error(), true)
+		} else {
+			if w.popup != nil {
+				w.popup.DismissInstance(item.monthKey, item.instanceKey)
+			}
+			delete(w.ui.expandedTasks, taskStateKey(item.monthKey, item.instanceKey))
+			w.showToast("已删除："+item.title, false)
 		}
 
 	case hitTodoToggle:
@@ -957,6 +1131,7 @@ func (w *StickyWindow) onPaint() {
 
 	w.backBuf.Present(hdc)
 	w.syncEditPosition(res.inputBoxRect)
+	w.syncTemplateEditPosition(res.tplInputBoxRect, res.bodyViewport)
 }
 
 func (w *StickyWindow) onNCHitTest(lp uintptr) uintptr {
@@ -1032,9 +1207,15 @@ func (w *StickyWindow) onDPIChanged(wp, lp uintptr) {
 	if w.editHwnd != 0 {
 		_, _, _ = procSendMessageW.Call(w.editHwnd, WM_SETFONT, 0, 0)
 	}
+	if w.tplEditHwnd != 0 {
+		_, _, _ = procSendMessageW.Call(w.tplEditHwnd, WM_SETFONT, 0, 0)
+	}
 	w.theme.Rebuild(w.dpi)
 	if w.editHwnd != 0 {
 		_, _, _ = procSendMessageW.Call(w.editHwnd, WM_SETFONT, w.theme.FontBody, 1)
+	}
+	if w.tplEditHwnd != 0 {
+		_, _, _ = procSendMessageW.Call(w.tplEditHwnd, WM_SETFONT, w.theme.FontBody, 1)
 	}
 	suggested := (*RECT)(uintptrToPtr(lp))
 	if suggested.Width() > 0 && suggested.Height() > 0 {
@@ -1055,6 +1236,7 @@ func (w *StickyWindow) onDPIChanged(wp, lp uintptr) {
 		SWP_NOZORDER|SWP_NOACTIVATE,
 	)
 	w.lastEditRect = RECT{}
+	w.lastTplEditRect = RECT{}
 	w.invalidate()
 }
 
@@ -1132,6 +1314,10 @@ func (w *StickyWindow) onDestroy() {
 	if w.editHwnd != 0 {
 		unregisterEdit(w.editHwnd)
 		w.editHwnd = 0
+	}
+	if w.tplEditHwnd != 0 {
+		unregisterEdit(w.tplEditHwnd)
+		w.tplEditHwnd = 0
 	}
 	unregisterWindow(w.hwnd)
 	if w.animSnap != nil {
@@ -1352,14 +1538,27 @@ func stickyWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		return w.theme.Brush(ColBgInput)
 
 	case WM_COMMAND:
-		if loword(wp) == editControlID {
-			code := hiword(wp)
+		ctrlID := loword(wp)
+		code := hiword(wp)
+		if ctrlID == editControlID {
 			if code == EN_SETFOCUS {
 				w.ui.inputFocused = true
 				_, _, _ = procKillTimer.Call(hwnd, timerEdgeHideID)
 				w.invalidate()
 			} else if code == EN_KILLFOCUS {
 				w.ui.inputFocused = false
+				w.invalidate()
+				if w.effectiveMode() == config.WindowModeEdgeHide && !w.ui.edgeCollapsed {
+					w.scheduleEdgeCollapseCheck()
+				}
+			}
+		} else if ctrlID == tplEditControlID {
+			if code == EN_SETFOCUS {
+				w.ui.tplInputFocused = true
+				_, _, _ = procKillTimer.Call(hwnd, timerEdgeHideID)
+				w.invalidate()
+			} else if code == EN_KILLFOCUS {
+				w.ui.tplInputFocused = false
 				w.invalidate()
 				if w.effectiveMode() == config.WindowModeEdgeHide && !w.ui.edgeCollapsed {
 					w.scheduleEdgeCollapseCheck()
@@ -1431,7 +1630,16 @@ func stickyWndProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 
 func editSubclassProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 	w := lookupEdit(hwnd)
-	if w == nil || w.origEditProc == 0 {
+	if w == nil {
+		ret, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wp, lp)
+		return ret
+	}
+	origProc := w.origEditProc
+	isTplEdit := hwnd == w.tplEditHwnd
+	if isTplEdit {
+		origProc = w.origTplEditProc
+	}
+	if origProc == 0 {
 		ret, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wp, lp)
 		return ret
 	}
@@ -1442,10 +1650,15 @@ func editSubclassProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 	case WM_IME_ENDCOMPOSITION:
 		w.imeComposing = false
 	case WM_KILLFOCUS:
+		// 仅当新焦点不在另一 EDIT 正在组字时复位（切出当前 EDIT 时原组字会话已结束）。
 		w.imeComposing = false
 	case WM_KEYDOWN:
 		if wp == VK_RETURN && !w.imeComposing {
-			w.submitManualTodo()
+			if isTplEdit {
+				w.submitManualInstance()
+			} else {
+				w.submitManualTodo()
+			}
 			return 0
 		}
 	case WM_CHAR:
@@ -1454,6 +1667,18 @@ func editSubclassProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		}
 	}
 
-	ret, _, _ := procCallWindowProcW.Call(w.origEditProc, hwnd, uintptr(msg), wp, lp)
+	ret, _, _ := procCallWindowProcW.Call(origProc, hwnd, uintptr(msg), wp, lp)
 	return ret
+}
+
+func isTaskDoneInSnapshot(snap ViewSnapshot, monthKey, instanceKey string) bool {
+	if snap.MonthView == nil {
+		return false
+	}
+	for _, it := range snap.MonthView.Completed {
+		if it.InstanceKey == instanceKey && (it.MonthKey == monthKey || it.SourceMonth == monthKey) {
+			return true
+		}
+	}
+	return false
 }

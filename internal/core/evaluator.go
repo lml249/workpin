@@ -247,6 +247,29 @@ func (e *RuleEvaluator) Evaluate(now time.Time, state *State) *MonthView {
 			histRes := e.evaluateMonth(histY, histM, now, state)
 			for _, ev := range histRes.instances {
 				it := ev.item
+				if it.ScheduleType == config.ScheduleTypeManualRecurring {
+					if it.TransferredToTodoID != "" {
+						continue
+					}
+					if it.Status == StatusDone {
+						if completedInMonth(it.CompletedAt, curMonthKey) {
+							crossItem := it
+							crossItem.SourceMonth = histMonthKey
+							crossItem.IsCrossMonth = true
+							view.Completed = append(view.Completed, crossItem)
+						}
+						continue
+					}
+					// 未完成的 manual_recurring 实例跨月自动延续，保留完整步骤快照与原月份键，不再落入 PrevMonthUnfinished。
+					crossItem := it
+					crossItem.SourceMonth = histMonthKey
+					crossItem.IsCrossMonth = true
+					classifyInstanceIntoView(view, evaluatedInstance{
+						item:      crossItem,
+						taskIndex: ev.taskIndex,
+					}, today)
+					continue
+				}
 				if it.Status == StatusDone || it.TransferredToTodoID != "" {
 					continue
 				}
@@ -506,7 +529,23 @@ func classifyInstanceIntoView(view *MonthView, ev evaluatedInstance, today Date)
 		}
 
 	case config.ScheduleTypeManualRecurring:
-		view.InProgress = append(view.InProgress, it)
+		if it.ScheduledDate == nil {
+			view.InProgress = append(view.InProgress, it)
+			return
+		}
+		if it.ScheduledDate.Before(today) {
+			it.IsOverdue = true
+			it.IsDueToday = false
+			view.TodayFocus = append(view.TodayFocus, it)
+		} else if it.ScheduledDate.Equal(today) {
+			it.IsDueToday = true
+			it.IsOverdue = false
+			view.TodayFocus = append(view.TodayFocus, it)
+		} else {
+			it.IsDueToday = false
+			it.IsOverdue = false
+			view.InProgress = append(view.InProgress, it)
+		}
 	}
 }
 
@@ -532,6 +571,7 @@ func (e *RuleEvaluator) evaluateMonth(year int, month time.Month, now time.Time,
 
 	// 记录每个非 manual_recurring 任务在本月的有效实例求值结果，供 after_task 依赖判定使用。
 	taskInstances := make(map[string][]evaluatedInstance, len(e.cfg.Tasks))
+	seenManualKeys := make(map[string]struct{})
 	taskOrder := topologicalTaskOrder(e.cfg.Tasks)
 	workdays := e.cal.MonthWorkdays(year, month)
 
@@ -775,6 +815,7 @@ func (e *RuleEvaluator) evaluateMonth(year int, month time.Month, now time.Time,
 			})
 
 			for _, sk := range keys {
+				seenManualKeys[sk.key] = struct{}{}
 				prog := monthProg[sk.key]
 				item := buildBaseTaskItem(monthKey, year, month, sk.key, task, prog, remindTime)
 				if prog != nil && prog.TitleSnapshot != "" {
@@ -788,11 +829,109 @@ func (e *RuleEvaluator) evaluateMonth(year int, month time.Month, now time.Time,
 					doneIDs = prog.StepsDone
 				}
 				item.Steps = buildStepViews(nil, snapSteps, doneIDs)
+				applyManualInstanceDueDate(&item, prog, remindTime, now.Location())
 				res.instances = append(res.instances, evaluatedInstance{
 					item:      item,
 					taskIndex: idx,
 				})
 			}
+		}
+	}
+
+	// 兼容已从配置中移除或已停用模板的孤儿 manual_recurring 实例（只要有快照即保留展示与操作，不默默丢失）。
+	if len(monthProg) > 0 {
+		type orphanKey struct {
+			taskID string
+			seq    int
+			key    string
+		}
+		var orphans []orphanKey
+		for k, prog := range monthProg {
+			if _, handled := seenManualKeys[k]; handled {
+				continue
+			}
+			if prog == nil || !isManualRecurringInstanceKey(k) {
+				continue
+			}
+			if prog.TransferredToTodoID != "" {
+				continue
+			}
+			if prog.TitleSnapshot == "" && !prog.StepsSnapshotted && len(prog.StepsSnapshot) == 0 {
+				continue
+			}
+			idxAt := strings.IndexByte(k, '@')
+			seq, _ := strconv.Atoi(k[idxAt+1:])
+			orphans = append(orphans, orphanKey{
+				taskID: k[:idxAt],
+				seq:    seq,
+				key:    k,
+			})
+		}
+		sort.Slice(orphans, func(i, j int) bool {
+			if orphans[i].taskID != orphans[j].taskID {
+				return orphans[i].taskID < orphans[j].taskID
+			}
+			return orphans[i].seq < orphans[j].seq
+		})
+
+		defaultRemind := e.cfg.Settings.DefaultRemindTime
+		for _, okItem := range orphans {
+			prog := monthProg[okItem.key]
+			status := prog.Status
+			if status == "" {
+				status = StatusInProgress
+			}
+			title := prog.TitleSnapshot
+			remindTime := defaultRemind
+			category := ""
+			priority := config.PriorityNormal
+			hint := ""
+			strongRemind := false
+			autoComplete := false
+			var paths []PathView
+			if tpl, exists := taskByID[okItem.taskID]; exists {
+				if title == "" {
+					title = tpl.Title
+				}
+				remindTime = tpl.EffectiveRemindTime(defaultRemind)
+				category = tpl.Category
+				priority = tpl.EffectivePriority()
+				hint = tpl.Hint
+				strongRemind = tpl.StrongRemind
+				autoComplete = tpl.AutoCompleteOnSteps
+				paths = expandPaths(tpl.Paths, year, month)
+			}
+			if title == "" {
+				title = okItem.taskID
+			}
+
+			item := TaskItemView{
+				Kind:                ItemKindTask,
+				MonthKey:            monthKey,
+				InstanceKey:         okItem.key,
+				TaskID:              okItem.taskID,
+				Title:               title,
+				Category:            category,
+				Priority:            priority,
+				ScheduleType:        config.ScheduleTypeManualRecurring,
+				Status:              status,
+				Note:                prog.Note,
+				Hint:                hint,
+				RemindTime:          remindTime,
+				StrongRemind:        strongRemind,
+				AutoCompleteOnSteps: autoComplete,
+				CompletedAt:         prog.CompletedAt,
+				SnoozedUntil:        prog.SnoozedUntil,
+				MutedDate:           prog.MutedDate,
+				TransferredToTodoID: prog.TransferredToTodoID,
+				Steps:               buildStepViews(nil, prog.StepsSnapshot, prog.StepsDone),
+				Paths:               paths,
+			}
+			applyManualInstanceDueDate(&item, prog, remindTime, now.Location())
+			res.instances = append(res.instances, evaluatedInstance{
+				item:      item,
+				taskIndex: len(e.cfg.Tasks),
+			})
 		}
 	}
 
@@ -954,4 +1093,37 @@ func appendUniqueStrings(dst []string, items ...string) []string {
 		}
 	}
 	return dst
+}
+
+func applyManualInstanceDueDate(item *TaskItemView, prog *TaskProgress, remindTime string, loc *time.Location) {
+	if item == nil || prog == nil {
+		return
+	}
+	rawDue := strings.TrimSpace(prog.DueDate)
+	if rawDue == "" {
+		return
+	}
+	dueDate, err := ParseDate(rawDue)
+	if err != nil {
+		return
+	}
+	dueCopy := dueDate
+	item.ScheduledDate = &dueCopy
+	if rt, err := dueCopy.AtTime(remindTime, loc); err == nil {
+		item.RemindAt = &rt
+	}
+}
+
+func completedInMonth(completedAt *string, monthKey string) bool {
+	if completedAt == nil || strings.TrimSpace(*completedAt) == "" {
+		return false
+	}
+	raw := strings.TrimSpace(*completedAt)
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return DateFromTime(t).MonthKey() == monthKey
+	}
+	if len(raw) >= 7 {
+		return raw[:7] == monthKey
+	}
+	return false
 }

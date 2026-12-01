@@ -400,7 +400,10 @@ func (w *StickyWindow) isCursorInWindow() bool {
 
 func (w *StickyWindow) currentEdgeGuardState() EdgeGuardState {
 	focusHwnd, _, _ := procGetFocus.Call()
-	editFocused := w.ui.inputFocused || (w.editHwnd != 0 && focusHwnd == w.editHwnd)
+	editFocused := w.ui.inputFocused ||
+		w.ui.tplInputFocused ||
+		(w.editHwnd != 0 && focusHwnd == w.editHwnd) ||
+		(w.tplEditHwnd != 0 && focusHwnd == w.tplEditHwnd)
 	return EdgeGuardState{
 		CursorInside:    w.isCursorInWindow(),
 		InputFocused:    editFocused,
@@ -657,17 +660,22 @@ func (w *StickyWindow) realignEdgeWindow() {
 		)
 	}
 	w.lastEditRect = RECT{}
+	w.lastTplEditRect = RECT{}
 	w.invalidate()
 }
 
 func (w *StickyWindow) syncEditVisibility(show bool) {
-	if w.editHwnd == 0 {
-		return
+	if w.editHwnd != 0 {
+		if show {
+			_, _, _ = procShowWindow.Call(w.editHwnd, SW_SHOW)
+		} else {
+			_, _, _ = procShowWindow.Call(w.editHwnd, SW_HIDE)
+		}
 	}
-	if show {
-		_, _, _ = procShowWindow.Call(w.editHwnd, SW_SHOW)
+	if !show {
+		w.hideTemplateEdit()
 	} else {
-		_, _, _ = procShowWindow.Call(w.editHwnd, SW_HIDE)
+		w.lastTplEditRect = RECT{}
 	}
 }
 

@@ -198,6 +198,38 @@ func (c *Controller) CreateManualInstance(taskID, note string) (string, ViewSnap
 	return createdKey, c.cloneSnapshotLocked(), nil
 }
 
+// SetManualInstanceDueDate 为指定 manual_recurring 实例设置或清空预约提醒日并原子落盘。
+func (c *Controller) SetManualInstanceDueDate(monthKey, instanceKey, dueDate string) (ViewSnapshot, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := c.nowFn()
+	err := c.store.Update(now, func(st *core.State) error {
+		return core.SetManualInstanceDueDate(st, monthKey, instanceKey, dueDate, now)
+	})
+	if err != nil {
+		return c.cloneSnapshotLocked(), err
+	}
+	c.rebuildSnapshotLocked(now)
+	return c.cloneSnapshotLocked(), nil
+}
+
+// DeleteManualInstance 删除指定月份的 manual_recurring 实例并原子落盘。
+func (c *Controller) DeleteManualInstance(monthKey, instanceKey string) (ViewSnapshot, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := c.nowFn()
+	err := c.store.Update(now, func(st *core.State) error {
+		return core.DeleteManualInstance(st, monthKey, instanceKey, now)
+	})
+	if err != nil {
+		return c.cloneSnapshotLocked(), err
+	}
+	c.rebuildSnapshotLocked(now)
+	return c.cloneSnapshotLocked(), nil
+}
+
 // AddManualTodo 新增一条临时待办并原子落盘。
 func (c *Controller) AddManualTodo(title string, dueDate *string) (*core.ManualTodo, ViewSnapshot, error) {
 	c.mu.Lock()

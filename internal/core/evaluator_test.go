@@ -885,3 +885,145 @@ func TestEvaluatorAfterTaskWindowCrossMonthClampingProjection(t *testing.T) {
 		t.Fatalf("2026-11-01 PrevMonthUnfinished = %+v, want DueDate=2026-10-09", prevItem)
 	}
 }
+
+func TestManualRecurringCrossMonthAndOrphan(t *testing.T) {
+	req := true
+	disabled := false
+	cfg := &config.Config{
+		SchemaVersion: 1,
+		Settings:      config.DefaultSettings(),
+		Tasks: []config.Task{
+			{
+				ID:                  "adhoc_archive",
+				Title:               "常规专项建档",
+				AutoCompleteOnSteps: true,
+				Schedule:            config.Schedule{Type: config.ScheduleTypeManualRecurring},
+				Steps: []config.Step{
+					{ID: "s1", Text: "阶段一", Required: &req},
+					{ID: "s2", Text: "阶段二", Required: &req},
+				},
+			},
+			{
+				ID:       "disabled_adhoc_tpl",
+				Title:    "停用常规模板",
+				Enabled:  &disabled,
+				Schedule: config.Schedule{Type: config.ScheduleTypeManualRecurring},
+			},
+		},
+	}
+
+	st := NewEmptyState()
+	novTime := time.Date(2026, 11, 25, 10, 0, 0, 0, testLoc())
+	decTime := time.Date(2026, 12, 18, 10, 0, 0, 0, testLoc())
+
+	kNov, err := CreateManualInstance(cfg, st, "2026-11", "adhoc_archive", "批次A", novTime)
+	if err != nil {
+		t.Fatalf("CreateManualInstance nov failed: %v", err)
+	}
+	if _, err := ToggleStep(cfg, st, "2026-11", kNov, "s1", novTime); err != nil {
+		t.Fatalf("ToggleStep nov s1 failed: %v", err)
+	}
+	// 12月实例预约 2027-01-20 提醒。
+	kDec, err := CreateManualInstance(cfg, st, "2026-12", "adhoc_archive", "批次B", decTime)
+	if err != nil {
+		t.Fatalf("CreateManualInstance dec failed: %v", err)
+	}
+	if err := SetManualInstanceDueDate(st, "2026-12", kDec, "2027-01-20", decTime); err != nil {
+		t.Fatalf("SetManualInstanceDueDate dec failed: %v", err)
+	}
+
+	// 12月已完成的旧实例（不应投影进 2027-01 Completed）。
+	kDecDone, err := CreateManualInstance(cfg, st, "2026-12", "adhoc_archive", "批次Z", decTime)
+	if err != nil {
+		t.Fatalf("CreateManualInstance decDone failed: %v", err)
+	}
+	if _, err := ToggleTaskDone(cfg, st, "2026-12", kDecDone, decTime); err != nil {
+		t.Fatalf("ToggleTaskDone decDone failed: %v", err)
+	}
+
+	// 已从配置移除模板的孤儿历史未完成实例。
+	st.Months["2026-12"]["legacy_adhoc_tpl@1"] = &TaskProgress{
+		Status:           StatusInProgress,
+		Note:             "批次C",
+		TitleSnapshot:    "历史归档模板",
+		StepsSnapshotted: true,
+		StepsSnapshot: []StepSnapshot{
+			{ID: "p1", Text: "核对归档资料", Required: true},
+		},
+		StepsDone: make([]string, 0),
+	}
+
+	// 已停用模板（enabled: false）的历史孤儿实例：有 steps_snapshot 但省略 title_snapshot，应回退模板标题而非 taskID。
+	st.Months["2026-12"]["disabled_adhoc_tpl@1"] = &TaskProgress{
+		Status:           StatusInProgress,
+		Note:             "批次D",
+		StepsSnapshotted: true,
+		StepsSnapshot: []StepSnapshot{
+			{ID: "d1", Text: "确认复核项", Required: true},
+		},
+		StepsDone: make([]string, 0),
+	}
+
+	eval := NewRuleEvaluator(cfg)
+
+	// 1. 2027-01-10：11月、12月未完成实例与孤儿实例均应投影至 InProgress，且不进 PrevMonthUnfinished。
+	jan10 := time.Date(2027, 1, 10, 9, 0, 0, 0, testLoc())
+	v10 := eval.Evaluate(jan10, st)
+	if len(v10.PrevMonthUnfinished) != 0 {
+		t.Fatalf("manual_recurring should not enter PrevMonthUnfinished, got %+v", v10.PrevMonthUnfinished)
+	}
+	if len(v10.Completed) != 0 {
+		t.Fatalf("dec completed item should not appear in 2027-01 Completed, got %+v", v10.Completed)
+	}
+
+	findIn := func(list []TaskItemView, mk, key string) *TaskItemView {
+		for i := range list {
+			if list[i].MonthKey == mk && list[i].InstanceKey == key {
+				return &list[i]
+			}
+		}
+		return nil
+	}
+
+	itNov := findIn(v10.InProgress, "2026-11", kNov)
+	if itNov == nil || !itNov.IsCrossMonth || itNov.SourceMonth != "2026-11" || itNov.Note != "批次A" || len(itNov.Steps) != 2 || !itNov.Steps[0].Done {
+		t.Fatalf("2026-11 manual instance not projected intact: %+v", itNov)
+	}
+	itDec := findIn(v10.InProgress, "2026-12", kDec)
+	if itDec == nil || !itDec.IsCrossMonth || itDec.ScheduledDate == nil || !itDec.ScheduledDate.Equal(NewDate(2027, 1, 20)) {
+		t.Fatalf("2026-12 manual instance with future due date should be in InProgress: %+v", itDec)
+	}
+	itOrphan := findIn(v10.InProgress, "2026-12", "legacy_adhoc_tpl@1")
+	if itOrphan == nil || !itOrphan.IsCrossMonth || itOrphan.Title != "历史归档模板" || itOrphan.Note != "批次C" || len(itOrphan.Steps) != 1 {
+		t.Fatalf("orphan historical manual instance not projected: %+v", itOrphan)
+	}
+	itDisabledOrphan := findIn(v10.InProgress, "2026-12", "disabled_adhoc_tpl@1")
+	if itDisabledOrphan == nil || itDisabledOrphan.Title != "停用常规模板" || itDisabledOrphan.Note != "批次D" {
+		t.Fatalf("disabled template orphan should fallback to template Title, got %+v", itDisabledOrphan)
+	}
+
+	// 2. 2027-01-20：预约日当天，kDec 应升入 TodayFocus 且 IsDueToday=true。
+	jan20 := time.Date(2027, 1, 20, 9, 0, 0, 0, testLoc())
+	v20 := eval.Evaluate(jan20, st)
+	itDec20 := findIn(v20.TodayFocus, "2026-12", kDec)
+	if itDec20 == nil || !itDec20.IsDueToday || itDec20.IsOverdue {
+		t.Fatalf("2027-01-20 expected kDec in TodayFocus with IsDueToday=true, got %+v", itDec20)
+	}
+
+	// 3. 在 2027-01-20 勾选 kNov 的最后一步 s2（自动完成）并手动完成孤儿实例 -> 写回原月并在 2027-01 Completed 可回看。
+	autoDone, err := ToggleStep(cfg, st, "2026-11", kNov, "s2", jan20)
+	if err != nil || !autoDone {
+		t.Fatalf("ToggleStep kNov s2 = (%v, %v), want (true, nil)", autoDone, err)
+	}
+	if _, err := ToggleTaskDone(cfg, st, "2026-12", "legacy_adhoc_tpl@1", jan20); err != nil {
+		t.Fatalf("ToggleTaskDone orphan failed: %v", err)
+	}
+
+	v20After := eval.Evaluate(jan20, st)
+	if cNov := findIn(v20After.Completed, "2026-11", kNov); cNov == nil || !cNov.IsCrossMonth || cNov.SourceMonth != "2026-11" {
+		t.Fatalf("expected kNov completed in 2027-01 to appear in Completed, got %+v", v20After.Completed)
+	}
+	if cOrphan := findIn(v20After.Completed, "2026-12", "legacy_adhoc_tpl@1"); cOrphan == nil || !cOrphan.IsCrossMonth {
+		t.Fatalf("expected orphan completed in 2027-01 to appear in Completed, got %+v", v20After.Completed)
+	}
+}

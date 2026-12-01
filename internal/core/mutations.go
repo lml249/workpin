@@ -22,8 +22,17 @@ func ToggleStep(cfg *config.Config, state *State, monthKey, instanceKey, stepID 
 	taskID := extractTaskIDFromInstanceKey(instanceKey)
 	task, found := findTaskByID(cfg, taskID)
 
-	monthMap := EnsureMonth(state, monthKey)
-	prog := ensureProgress(monthMap, instanceKey)
+	var prog *TaskProgress
+	if isManualRecurringInstanceKey(instanceKey) {
+		var lookupErr error
+		prog, lookupErr = lookupManualProgress(state, monthKey, instanceKey)
+		if lookupErr != nil {
+			return false, lookupErr
+		}
+	} else {
+		monthMap := EnsureMonth(state, monthKey)
+		prog = ensureProgress(monthMap, instanceKey)
+	}
 
 	// 确定有效步骤列表：manual_recurring 实例（<task_id>@<seq>）永远只使用自身 StepsSnapshot，绝不回退读取实时模板。
 	var steps []StepSnapshot
@@ -119,8 +128,17 @@ func ToggleTaskDone(cfg *config.Config, state *State, monthKey, instanceKey stri
 		return false, err
 	}
 
-	monthMap := EnsureMonth(state, monthKey)
-	prog := ensureProgress(monthMap, instanceKey)
+	var prog *TaskProgress
+	if isManualRecurringInstanceKey(instanceKey) {
+		var lookupErr error
+		prog, lookupErr = lookupManualProgress(state, monthKey, instanceKey)
+		if lookupErr != nil {
+			return false, lookupErr
+		}
+	} else {
+		monthMap := EnsureMonth(state, monthKey)
+		prog = ensureProgress(monthMap, instanceKey)
+	}
 
 	if prog.Status == StatusDone {
 		prog.CompletedAt = nil
@@ -150,8 +168,17 @@ func SnoozeInstance(state *State, monthKey, instanceKey string, duration time.Du
 	if duration <= 0 {
 		return fmt.Errorf("推迟时长必须大于 0")
 	}
-	monthMap := EnsureMonth(state, monthKey)
-	prog := ensureProgress(monthMap, instanceKey)
+	var prog *TaskProgress
+	if isManualRecurringInstanceKey(instanceKey) {
+		var lookupErr error
+		prog, lookupErr = lookupManualProgress(state, monthKey, instanceKey)
+		if lookupErr != nil {
+			return lookupErr
+		}
+	} else {
+		monthMap := EnsureMonth(state, monthKey)
+		prog = ensureProgress(monthMap, instanceKey)
+	}
 	prog.SnoozedUntil = stringPtr(now.Add(duration).Format(time.RFC3339))
 	state.UpdatedAt = now.Format(time.RFC3339)
 	return nil
@@ -162,8 +189,17 @@ func MuteInstanceToday(state *State, monthKey, instanceKey string, now time.Time
 	if state == nil {
 		return fmt.Errorf("运行态 state 不能为空")
 	}
-	monthMap := EnsureMonth(state, monthKey)
-	prog := ensureProgress(monthMap, instanceKey)
+	var prog *TaskProgress
+	if isManualRecurringInstanceKey(instanceKey) {
+		var lookupErr error
+		prog, lookupErr = lookupManualProgress(state, monthKey, instanceKey)
+		if lookupErr != nil {
+			return lookupErr
+		}
+	} else {
+		monthMap := EnsureMonth(state, monthKey)
+		prog = ensureProgress(monthMap, instanceKey)
+	}
 	prog.MutedDate = stringPtr(DateFromTime(now).String())
 	state.UpdatedAt = now.Format(time.RFC3339)
 	return nil
@@ -196,8 +232,18 @@ func CreateManualInstance(cfg *config.Config, state *State, monthKey, taskID, no
 			}
 		}
 	}
+	seqKey := monthKey + "|" + taskID
+	if state.ManualSeq != nil && state.ManualSeq[seqKey] > maxSeq {
+		maxSeq = state.ManualSeq[seqKey]
+	}
 
-	nextKey := ManualInstanceKey(taskID, maxSeq+1)
+	nextSeq := maxSeq + 1
+	if state.ManualSeq == nil {
+		state.ManualSeq = make(map[string]int)
+	}
+	state.ManualSeq[seqKey] = nextSeq
+
+	nextKey := ManualInstanceKey(taskID, nextSeq)
 	snap := make([]StepSnapshot, 0, len(task.Steps))
 	for _, s := range task.Steps {
 		snap = append(snap, StepSnapshot{
@@ -217,6 +263,93 @@ func CreateManualInstance(cfg *config.Config, state *State, monthKey, taskID, no
 	}
 	state.UpdatedAt = now.Format(time.RFC3339)
 	return nextKey, nil
+}
+
+// SetManualInstanceDueDate 为指定 manual_recurring 实例设置或清空预约提醒日（YYYY-MM-DD）。
+// 设置或清空时均重置旧的推迟、今日静默与提醒去重字段，确保改期后能按新日期正常提醒。
+func SetManualInstanceDueDate(state *State, monthKey, instanceKey, dueDate string, now time.Time) error {
+	if state == nil {
+		return fmt.Errorf("运行态 state 不能为空")
+	}
+	if _, _, err := ParseMonthKey(monthKey); err != nil {
+		return err
+	}
+	if !isManualRecurringInstanceKey(instanceKey) {
+		return fmt.Errorf("实例 %q 不是 manual_recurring 实例，不支持设置预约提醒日", instanceKey)
+	}
+	if state.Months == nil || state.Months[monthKey] == nil || state.Months[monthKey][instanceKey] == nil {
+		return fmt.Errorf("月份 %s 中未找到实例 %q", monthKey, instanceKey)
+	}
+
+	prog := state.Months[monthKey][instanceKey]
+	trimmed := strings.TrimSpace(dueDate)
+	if trimmed == "" {
+		prog.DueDate = ""
+	} else {
+		d, err := ParseDate(trimmed)
+		if err != nil {
+			return err
+		}
+		prog.DueDate = d.String()
+	}
+
+	prog.SnoozedUntil = nil
+	prog.MutedDate = nil
+	prog.LastRemindedDate = ""
+	prog.LastRemindedBatch = ""
+	state.UpdatedAt = now.Format(time.RFC3339)
+	return nil
+}
+
+// DeleteManualInstance 删除指定月份中的 manual_recurring 实例。
+func DeleteManualInstance(state *State, monthKey, instanceKey string, now time.Time) error {
+	if state == nil {
+		return fmt.Errorf("运行态 state 不能为空")
+	}
+	if _, _, err := ParseMonthKey(monthKey); err != nil {
+		return err
+	}
+	if !isManualRecurringInstanceKey(instanceKey) {
+		return fmt.Errorf("实例 %q 不是 manual_recurring 实例，不支持删除", instanceKey)
+	}
+	if state.Months == nil || state.Months[monthKey] == nil || state.Months[monthKey][instanceKey] == nil {
+		return fmt.Errorf("月份 %s 中未找到实例 %q", monthKey, instanceKey)
+	}
+
+	// 删除前将当前序号写入高水位表，兼容存量旧版 data.json（ManualSeq 为空）删除后不复用旧 key。
+	if idxAt := strings.IndexByte(instanceKey, '@'); idxAt > 0 {
+		taskID := instanceKey[:idxAt]
+		if seq, err := strconv.Atoi(instanceKey[idxAt+1:]); err == nil && seq > 0 {
+			if state.ManualSeq == nil {
+				state.ManualSeq = make(map[string]int)
+			}
+			seqKey := monthKey + "|" + taskID
+			if state.ManualSeq[seqKey] < seq {
+				state.ManualSeq[seqKey] = seq
+			}
+		}
+	}
+
+	delete(state.Months[monthKey], instanceKey)
+	state.UpdatedAt = now.Format(time.RFC3339)
+	return nil
+}
+
+// ManualFollowUpDates 计算随来随办快捷预约的候选提醒日（如本月 20 日与次月 20 日）。
+// 仅当今天严格早于本月目标日时返回 thisMonth，避免当日或已过目标日误点立刻逾期；nextMonth 始终返回次月夹取日。
+func ManualFollowUpDates(today Date, anchorDay int) (thisMonth *Date, nextMonth Date) {
+	if anchorDay < 1 {
+		anchorDay = 20
+	}
+	nextY, nextM := NextMonth(today.Year, today.Month)
+	nextMonth = ClampDay(nextY, nextM, anchorDay)
+
+	curTarget := ClampDay(today.Year, today.Month, anchorDay)
+	if today.Before(curTarget) {
+		t := curTarget
+		thisMonth = &t
+	}
+	return thisMonth, nextMonth
 }
 
 // AddManualTodo 新增一条手动临时待办。
@@ -429,6 +562,17 @@ func syncDependentAfterTaskDueDates(cfg *config.Config, state *State, monthKey s
 			prog.DueDate = ""
 		}
 	}
+}
+
+func lookupManualProgress(state *State, monthKey, instanceKey string) (*TaskProgress, error) {
+	if state == nil || state.Months == nil || state.Months[monthKey] == nil || state.Months[monthKey][instanceKey] == nil {
+		return nil, fmt.Errorf("月份 %s 中未找到随来随办实例 %q", monthKey, instanceKey)
+	}
+	prog := state.Months[monthKey][instanceKey]
+	if prog.StepsDone == nil {
+		prog.StepsDone = make([]string, 0)
+	}
+	return prog, nil
 }
 
 func ensureProgress(monthMap map[string]*TaskProgress, instanceKey string) *TaskProgress {

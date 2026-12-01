@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"workpin/internal/config"
 	"workpin/internal/core"
 )
 
@@ -828,5 +829,169 @@ func TestSingleInstanceIdentityNormalization(t *testing.T) {
 	wc := WakeMessageName(c)
 	if wa != wb || wa == wc {
 		t.Fatalf("unexpected wake message names: a=%q b=%q c=%q", wa, wb, wc)
+	}
+}
+
+func TestFormatTaskMetaManualRecurring(t *testing.T) {
+	d20 := core.NewDate(2026, 12, 20)
+	doneAt := "2026-12-20T10:00:00+08:00"
+	steps := []core.StepView{
+		{ID: "s1", Text: "阶段一", Done: true},
+		{ID: "s2", Text: "阶段二", Done: false},
+	}
+
+	cases := []struct {
+		name     string
+		item     core.TaskItemView
+		wantText string
+		wantTone TaskMetaTone
+	}{
+		{
+			name: "无预约当月随来随办",
+			item: core.TaskItemView{
+				ScheduleType: config.ScheduleTypeManualRecurring,
+				Status:       core.StatusInProgress,
+				Steps:        steps,
+			},
+			wantText: "随来随办 · 步骤 1/2",
+			wantTone: TaskMetaToneMuted,
+		},
+		{
+			name: "无预约跨月续办",
+			item: core.TaskItemView{
+				ScheduleType: config.ScheduleTypeManualRecurring,
+				Status:       core.StatusInProgress,
+				IsCrossMonth: true,
+				SourceMonth:  "2026-11",
+				Steps:        steps,
+			},
+			wantText: "续自 2026-11 · 步骤 1/2",
+			wantTone: TaskMetaToneMuted,
+		},
+		{
+			name: "已设预约未到日",
+			item: core.TaskItemView{
+				ScheduleType:  config.ScheduleTypeManualRecurring,
+				Status:        core.StatusInProgress,
+				ScheduledDate: &d20,
+				Steps:         steps,
+			},
+			wantText: "待 12-20 提醒 · 步骤 1/2",
+			wantTone: TaskMetaToneAccent,
+		},
+		{
+			name: "预约日今日到期",
+			item: core.TaskItemView{
+				ScheduleType:  config.ScheduleTypeManualRecurring,
+				Status:        core.StatusInProgress,
+				ScheduledDate: &d20,
+				IsDueToday:    true,
+				Steps:         steps,
+			},
+			wantText: "今日到期 · 12-20 · 步骤 1/2",
+			wantTone: TaskMetaToneDanger,
+		},
+		{
+			name: "预约日已逾期",
+			item: core.TaskItemView{
+				ScheduleType:  config.ScheduleTypeManualRecurring,
+				Status:        core.StatusInProgress,
+				ScheduledDate: &d20,
+				IsOverdue:     true,
+				Steps:         steps,
+			},
+			wantText: "已逾期 · 12-20 · 步骤 1/2",
+			wantTone: TaskMetaToneDanger,
+		},
+		{
+			name: "已完成",
+			item: core.TaskItemView{
+				ScheduleType: config.ScheduleTypeManualRecurring,
+				Status:       core.StatusDone,
+				CompletedAt:  &doneAt,
+			},
+			wantText: "已完成 12-20",
+			wantTone: TaskMetaToneSuccess,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotText, gotTone := FormatTaskMeta(tc.item)
+			if gotText != tc.wantText || gotTone != tc.wantTone {
+				t.Fatalf("FormatTaskMeta = (%q, %v), want (%q, %v)", gotText, gotTone, tc.wantText, tc.wantTone)
+			}
+		})
+	}
+}
+
+func TestCountEdgeStripTasksManualRecurringDueDate(t *testing.T) {
+	cfg := &config.Config{
+		SchemaVersion: 1,
+		Settings:      config.DefaultSettings(),
+		Holidays: map[string]config.YearHolidays{
+			"2026": {},
+		},
+		Tasks: []config.Task{
+			{
+				ID:       "adhoc_archive",
+				Title:    "常规专项建档",
+				Schedule: config.Schedule{Type: config.ScheduleTypeManualRecurring},
+			},
+		},
+	}
+	st := core.NewEmptyState()
+	t10 := time.Date(2026, 12, 10, 10, 0, 0, 0, time.Local)
+	k, err := core.CreateManualInstance(cfg, st, "2026-12", "adhoc_archive", "批次A", t10)
+	if err != nil {
+		t.Fatalf("CreateManualInstance failed: %v", err)
+	}
+	if err := core.SetManualInstanceDueDate(st, "2026-12", k, "2026-12-20", t10); err != nil {
+		t.Fatalf("SetManualInstanceDueDate failed: %v", err)
+	}
+
+	eval := core.NewRuleEvaluator(cfg)
+	// 未到 20 日：计入黄格（inProgress=1, todayPending=0）。
+	mvBefore := eval.Evaluate(time.Date(2026, 12, 15, 10, 0, 0, 0, time.Local), st)
+	if tp, ip := CountEdgeStripTasks(mvBefore); tp != 0 || ip != 1 {
+		t.Fatalf("12-15 CountEdgeStripTasks = (%d, %d), want (0, 1)", tp, ip)
+	}
+
+	// 到 20 日：升入 TodayFocus，计入红格（todayPending=1, inProgress=0）。
+	mvDue := eval.Evaluate(time.Date(2026, 12, 20, 10, 0, 0, 0, time.Local), st)
+	if tp, ip := CountEdgeStripTasks(mvDue); tp != 1 || ip != 0 {
+		t.Fatalf("12-20 CountEdgeStripTasks = (%d, %d), want (1, 0)", tp, ip)
+	}
+}
+
+func TestShouldShowTemplateEdit(t *testing.T) {
+	vp := WorkRect{Left: 0, Top: 50, Right: 360, Bottom: 500}
+	inVP := WorkRect{Left: 16, Top: 120, Right: 280, Bottom: 138}
+	clipTop := WorkRect{Left: 16, Top: 40, Right: 280, Bottom: 58}
+	clipBot := WorkRect{Left: 16, Top: 490, Right: 280, Bottom: 508}
+
+	if !ShouldShowTemplateEdit(true, false, false, false, inVP, vp) {
+		t.Fatalf("expected visible when open and inside viewport")
+	}
+	if ShouldShowTemplateEdit(false, false, false, false, inVP, vp) {
+		t.Fatalf("expected hidden when template drawer closed")
+	}
+	if ShouldShowTemplateEdit(true, true, false, false, inVP, vp) {
+		t.Fatalf("expected hidden when in_progress section collapsed")
+	}
+	if ShouldShowTemplateEdit(true, false, true, false, inVP, vp) {
+		t.Fatalf("expected hidden when edge collapsed")
+	}
+	if ShouldShowTemplateEdit(true, false, false, true, inVP, vp) {
+		t.Fatalf("expected hidden during edge animation")
+	}
+	if ShouldShowTemplateEdit(true, false, false, false, clipTop, vp) {
+		t.Fatalf("expected hidden when partially clipped above viewport top")
+	}
+	if ShouldShowTemplateEdit(true, false, false, false, clipBot, vp) {
+		t.Fatalf("expected hidden when partially clipped below viewport bottom")
+	}
+	if ShouldShowTemplateEdit(true, false, false, false, WorkRect{}, vp) {
+		t.Fatalf("expected hidden for zero input rect")
 	}
 }

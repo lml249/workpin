@@ -860,6 +860,12 @@ func cloneState(src *core.State) *core.State {
 		Months:        make(map[string]map[string]*core.TaskProgress, len(src.Months)),
 		ManualTodos:   make([]*core.ManualTodo, 0, len(src.ManualTodos)),
 	}
+	if len(src.ManualSeq) > 0 {
+		dst.ManualSeq = make(map[string]int, len(src.ManualSeq))
+		for k, v := range src.ManualSeq {
+			dst.ManualSeq[k] = v
+		}
+	}
 
 	for monthKey, tasks := range src.Months {
 		monthCopy := make(map[string]*core.TaskProgress, len(tasks))

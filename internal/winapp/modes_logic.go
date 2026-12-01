@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"workpin/internal/config"
 	"workpin/internal/core"
 )
 
@@ -99,6 +100,7 @@ func FormatTaskMeta(item core.TaskItemView) (string, TaskMetaTone) {
 	if item.NoTriggerThisMonth && item.NoTriggerReason != "" {
 		return item.NoTriggerReason, TaskMetaToneDisabled
 	}
+	dateHandled := false
 	if item.Status == core.StatusDone {
 		if item.CompletedAt != nil && len(*item.CompletedAt) >= 10 {
 			parts = append(parts, "已完成 "+(*item.CompletedAt)[5:10])
@@ -106,6 +108,22 @@ func FormatTaskMeta(item core.TaskItemView) (string, TaskMetaTone) {
 			parts = append(parts, "已完成")
 		}
 		tone = TaskMetaToneSuccess
+	} else if item.ScheduleType == config.ScheduleTypeManualRecurring {
+		if item.ScheduledDate != nil && !item.IsOverdue && !item.IsDueToday {
+			parts = append(parts, "待 "+item.ScheduledDate.String()[5:]+" 提醒")
+			tone = TaskMetaToneAccent
+			dateHandled = true
+		} else if item.IsOverdue {
+			parts = append(parts, "已逾期")
+			tone = TaskMetaToneDanger
+		} else if item.IsDueToday {
+			parts = append(parts, "今日到期")
+			tone = TaskMetaToneDanger
+		} else if item.IsCrossMonth && item.SourceMonth != "" {
+			parts = append(parts, "续自 "+item.SourceMonth)
+		} else {
+			parts = append(parts, "随来随办")
+		}
 	} else if item.IsOverdue {
 		parts = append(parts, "已逾期")
 		tone = TaskMetaToneDanger
@@ -117,10 +135,12 @@ func FormatTaskMeta(item core.TaskItemView) (string, TaskMetaTone) {
 		tone = TaskMetaToneDanger
 	}
 
-	if item.WindowStart != nil && item.WindowEnd != nil {
-		parts = append(parts, item.WindowStart.String()[5:]+"~"+item.WindowEnd.String()[5:])
-	} else if item.ScheduledDate != nil {
-		parts = append(parts, item.ScheduledDate.String()[5:])
+	if !dateHandled {
+		if item.WindowStart != nil && item.WindowEnd != nil {
+			parts = append(parts, item.WindowStart.String()[5:]+"~"+item.WindowEnd.String()[5:])
+		} else if item.ScheduledDate != nil {
+			parts = append(parts, item.ScheduledDate.String()[5:])
+		}
 	}
 
 	if len(item.Steps) > 0 {
@@ -143,6 +163,26 @@ func FormatTaskMeta(item core.TaskItemView) (string, TaskMetaTone) {
 		return "点击展开详情", tone
 	}
 	return strings.Join(parts, " · "), tone
+}
+
+// FormatManualInstanceTitle 格式化随来随办实例显示标题（模板名 · 备注/批次）。
+func FormatManualInstanceTitle(title, note string) string {
+	return core.FormatTaskDisplayTitle(title, note)
+}
+
+// ShouldShowTemplateEdit 判断随来随办内联备注 EDIT 控件在当前视口与窗口状态下是否应当显示。
+// 仅当抽屉展开、区块未折叠、窗口未处于贴边收起/动画期、且输入框完整落在可滚动视口内时返回 true，防止原生子控件穿透顶栏或底栏。
+func ShouldShowTemplateEdit(templateOpen, sectionCollapsed, edgeCollapsed, edgeAnimActive bool, inputRect, viewport WorkRect) bool {
+	if !templateOpen || sectionCollapsed || edgeCollapsed || edgeAnimActive {
+		return false
+	}
+	if inputRect.Width() <= 0 || inputRect.Height() <= 0 {
+		return false
+	}
+	if viewport.Width() <= 0 || viewport.Height() <= 0 {
+		return false
+	}
+	return inputRect.Top >= viewport.Top && inputRect.Bottom <= viewport.Bottom
 }
 
 // CountEdgeStripTasks 统计贴边 4 格短条所需的今日待处理数（红格）与本月进行中数（黄格）。

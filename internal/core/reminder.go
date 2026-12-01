@@ -143,11 +143,14 @@ func (p *ReminderPlanner) collectDueReminders(cfg *config.Config, state *State, 
 			continue
 		}
 
-		// 周期任务实例：忽略已完成、已转入、无触发日、manual_recurring（无定时提醒）。
+		// 周期任务实例：忽略已完成、已转入、无触发日，以及未设预约提醒日的 manual_recurring 实例。
 		if item.Status == StatusDone || item.TransferredToTodoID != "" || item.NoTriggerThisMonth {
 			continue
 		}
-		if item.ScheduleType == config.ScheduleTypeManualRecurring {
+		if item.ScheduleType == config.ScheduleTypeManualRecurring && item.ScheduledDate == nil {
+			continue
+		}
+		if item.ScheduleType == config.ScheduleTypeManualRecurring && item.ScheduledDate != nil && item.ScheduledDate.After(today) {
 			continue
 		}
 
@@ -178,7 +181,7 @@ func (p *ReminderPlanner) collectDueReminders(cfg *config.Config, state *State, 
 					SourceMonth:   item.SourceMonth,
 					InstanceKey:   item.InstanceKey,
 					TaskID:        item.TaskID,
-					Title:         item.Title,
+					Title:         FormatTaskDisplayTitle(item.Title, item.Note),
 					StrongRemind:  item.StrongRemind,
 					IsOverdue:     item.IsOverdue,
 					IsSnoozeDue:   true,
@@ -212,7 +215,7 @@ func (p *ReminderPlanner) collectDueReminders(cfg *config.Config, state *State, 
 				SourceMonth:   item.SourceMonth,
 				InstanceKey:   item.InstanceKey,
 				TaskID:        item.TaskID,
-				Title:         item.Title,
+				Title:         FormatTaskDisplayTitle(item.Title, item.Note),
 				StrongRemind:  item.StrongRemind,
 				IsOverdue:     item.IsOverdue,
 				IsSnoozeDue:   false,
@@ -267,7 +270,7 @@ func resolveInstanceRemindAt(item TaskItemView, prog *TaskProgress, today Date, 
 		}
 		return time.Time{}, false
 
-	case config.ScheduleTypeFixedDays, config.ScheduleTypeNthWorkday, config.ScheduleTypeAfterTask:
+	case config.ScheduleTypeFixedDays, config.ScheduleTypeNthWorkday, config.ScheduleTypeAfterTask, config.ScheduleTypeManualRecurring:
 		if item.ScheduleType == config.ScheduleTypeAfterTask && item.WindowStart != nil && item.WindowEnd != nil {
 			if today.Before(*item.WindowStart) {
 				return time.Time{}, false

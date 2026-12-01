@@ -20,6 +20,7 @@ type State struct {
 	UpdatedAt     string                              `json:"updated_at"`
 	UIState       UIState                             `json:"ui_state"`
 	Months        map[string]map[string]*TaskProgress `json:"months"`
+	ManualSeq     map[string]int                      `json:"manual_seq,omitempty"`
 	ManualTodos   []*ManualTodo                       `json:"manual_todos"`
 }
 
@@ -118,6 +119,15 @@ func FixedDayInstanceKey(taskID string, day int) string {
 // ManualInstanceKey 生成 manual_recurring 任务实例的规范状态键：<task_id>@<seq>。
 func ManualInstanceKey(taskID string, seq int) string {
 	return fmt.Sprintf("%s@%d", taskID, seq)
+}
+
+// FormatTaskDisplayTitle 组合任务标题与实例备注（如批次号/备注）。
+func FormatTaskDisplayTitle(title, note string) string {
+	trimmedNote := strings.TrimSpace(note)
+	if trimmedNote == "" {
+		return title
+	}
+	return title + " · " + trimmedNote
 }
 
 func stringPtr(s string) *string {

@@ -22,6 +22,7 @@ const (
 	hitPrevTransfer
 	hitSectionToggle
 	hitTemplateDrawerToggle
+	hitTemplateSelect
 	hitTemplateCreate
 	hitTaskToggleExpand
 	hitTaskDone
@@ -31,6 +32,8 @@ const (
 	hitTaskSnooze1h
 	hitTaskSnooze2h
 	hitTaskMuteToday
+	hitManualSetDueDate
+	hitManualDelete
 	hitTodoToggle
 	hitTodoPin
 	hitTodoDelete
@@ -63,9 +66,11 @@ type uiRuntimeState struct {
 	hoverIdx         int
 	expandedTasks    map[string]bool
 	collapsedSec     map[string]bool
-	prevExpanded     bool
-	templateOpen     bool
-	inputFocused     bool
+	prevExpanded      bool
+	templateOpen      bool
+	tplSelectedTaskID string
+	tplInputFocused   bool
+	inputFocused      bool
 	edgeCollapsed    bool
 	edgeStripHovered bool
 	pinLocked        bool
@@ -94,24 +99,26 @@ func taskStateKey(monthKey, instanceKey string) string {
 }
 
 type layoutResult struct {
-	hits         []hitItem
-	headerRect   RECT
-	bodyViewport RECT
-	inputBoxRect RECT
-	contentH     int32
-	maxScrollY   int32
+	hits            []hitItem
+	headerRect      RECT
+	bodyViewport    RECT
+	inputBoxRect    RECT
+	tplInputBoxRect RECT
+	contentH        int32
+	maxScrollY      int32
 }
 
 type viewRenderer struct {
-	hdc     uintptr
-	theme   *GDITheme
-	dpi     uint32
-	snap    ViewSnapshot
-	ui      *uiRuntimeState
-	client  RECT
-	hits    []hitItem
-	clipBox RECT
-	clipping bool
+	hdc             uintptr
+	theme           *GDITheme
+	dpi             uint32
+	snap            ViewSnapshot
+	ui              *uiRuntimeState
+	client          RECT
+	hits            []hitItem
+	clipBox         RECT
+	clipping        bool
+	tplInputBoxRect RECT
 }
 
 func (r *viewRenderer) s(logical int) int32 {
@@ -205,12 +212,13 @@ func renderView(hdc uintptr, theme *GDITheme, snap ViewSnapshot, ui *uiRuntimeSt
 	DrawRectBorder(hdc, theme, clientRect, winBorder, bw)
 
 	return layoutResult{
-		hits:         r.hits,
-		headerRect:   headerRect,
-		bodyViewport: bodyViewport,
-		inputBoxRect: inputBoxRect,
-		contentH:     contentH,
-		maxScrollY:   maxScrollY,
+		hits:            r.hits,
+		headerRect:      headerRect,
+		bodyViewport:    bodyViewport,
+		inputBoxRect:    inputBoxRect,
+		tplInputBoxRect: r.tplInputBoxRect,
+		contentH:        contentH,
+		maxScrollY:      maxScrollY,
 	}
 }
 
@@ -816,12 +824,13 @@ func (r *viewRenderer) drawPrevUnfinishedBlock(left, right, y int32, items []cor
 			Right:  rowRc.Right - r.s(6),
 			Bottom: rowRc.Top + (rowH+btnH)/2,
 		}
+		displayTitle := core.FormatTaskDisplayTitle(it.Title, it.Note)
 		bIdx := r.addHit(hitItem{
 			rect:        btnRc,
 			kind:        hitPrevTransfer,
 			monthKey:    it.FromMonth,
 			instanceKey: it.FromKey,
-			title:       it.Title,
+			title:       displayTitle,
 		})
 		bFill := ColAccentPrimarySoft
 		if r.isHovered(bIdx) {
@@ -834,7 +843,7 @@ func (r *viewRenderer) drawPrevUnfinishedBlock(left, right, y int32, items []cor
 		DrawRoundRect(r.hdc, r.theme, btnRc, r.s(4), bFill, true, ColAccentPrimaryBorder, BorderWidth(r.dpi))
 		DrawTextInRect(r.hdc, "转入本月", btnRc, r.theme.FontCaption, bTextCol, DT_CENTER|DT_VCENTER|DT_SINGLELINE)
 
-		title := it.Title
+		title := displayTitle
 		if it.OverdueReason != "" {
 			title = title + " · " + it.OverdueReason
 		} else if it.IsOverdue {
@@ -899,12 +908,31 @@ func (r *viewRenderer) drawTemplateDrawer(left, right, y int32, templates []core
 		return y
 	}
 
-	y += r.s(4)
-	chipH := r.s(24)
-	gap := r.s(6)
+	// 1) 模板选择芯片行（自动解析有效选中模板，配置重载导致原 ID 不存在时回落第 1 个）
+	selectedID := ""
+	selectedTitle := ""
+	if r.ui != nil {
+		selectedID = r.ui.tplSelectedTaskID
+	}
+	foundSelected := false
+	for _, tpl := range templates {
+		if tpl.TaskID == selectedID {
+			selectedTitle = tpl.Title
+			foundSelected = true
+			break
+		}
+	}
+	if !foundSelected && len(templates) > 0 {
+		selectedID = templates[0].TaskID
+		selectedTitle = templates[0].Title
+	}
+
+	y += r.s(5)
+	chipH := r.s(22)
+	gap := r.s(5)
 	curX := left
 	for _, tpl := range templates {
-		lbl := "+ " + tpl.Title
+		lbl := tpl.Title
 		w := MeasureTextWidth(r.hdc, lbl, r.theme.FontCaption) + r.s(14)
 		maxW := right - left
 		if w > maxW {
@@ -915,16 +943,63 @@ func (r *viewRenderer) drawTemplateDrawer(left, right, y int32, templates []core
 			y += chipH + r.s(4)
 		}
 		cRc := RECT{Left: curX, Top: y, Right: curX + w, Bottom: y + chipH}
-		cIdx := r.addHit(hitItem{rect: cRc, kind: hitTemplateCreate, taskID: tpl.TaskID, title: tpl.Title})
+		cIdx := r.addHit(hitItem{rect: cRc, kind: hitTemplateSelect, taskID: tpl.TaskID, title: tpl.Title})
+		selected := tpl.TaskID == selectedID
 		cBg := ColBgCard
-		if r.isHovered(cIdx) {
+		cBorder := ColAccentPrimaryBorder
+		cTxt := ColAccentPrimary
+		if selected {
+			cBg = ColAccentPrimary
+			cBorder = ColAccentPrimary
+			cTxt = ColTextInverse
+			if r.isHovered(cIdx) {
+				cBg = ColAccentPrimaryHover
+				cBorder = ColAccentPrimaryHover
+			}
+		} else if r.isHovered(cIdx) {
 			cBg = ColAccentPrimarySoft
 		}
-		DrawRoundRect(r.hdc, r.theme, cRc, r.s(4), cBg, true, ColAccentPrimaryBorder, BorderWidth(r.dpi))
-		DrawTextInRect(r.hdc, lbl, cRc, r.theme.FontCaption, ColAccentPrimary, DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS)
+		DrawRoundRect(r.hdc, r.theme, cRc, r.s(4), cBg, true, cBorder, BorderWidth(r.dpi))
+		DrawTextInRect(r.hdc, lbl, cRc, r.theme.FontCaption, cTxt, DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS)
 		curX += w + gap
 	}
-	return y + chipH
+	y += chipH + r.s(5)
+
+	// 2) 备注/批次内联输入行：左侧圆角底框（承载原生 EDIT 控件）+ 右侧 [+ 新建] 按钮
+	rowH := r.s(28)
+	btnW := r.s(54)
+	btnGap := r.s(6)
+	boxRc := RECT{Left: left, Top: y, Right: right - btnW - btnGap, Bottom: y + rowH}
+	borderCol := ColBorderCard
+	if r.ui != nil && r.ui.tplInputFocused {
+		borderCol = ColAccentPrimary
+	}
+	DrawRoundRect(r.hdc, r.theme, boxRc, r.s(5), ColBgInput, true, borderCol, BorderWidth(r.dpi))
+
+	editH := r.s(18)
+	editTop := boxRc.Top + (boxRc.Height()-editH)/2
+	r.tplInputBoxRect = RECT{
+		Left:   boxRc.Left + r.s(6),
+		Top:    editTop,
+		Right:  boxRc.Right - r.s(6),
+		Bottom: editTop + editH,
+	}
+
+	createRc := RECT{Left: boxRc.Right + btnGap, Top: y, Right: right, Bottom: y + rowH}
+	createIdx := r.addHit(hitItem{
+		rect:   createRc,
+		kind:   hitTemplateCreate,
+		taskID: selectedID,
+		title:  selectedTitle,
+	})
+	createBg := ColAccentPrimary
+	if r.isHovered(createIdx) {
+		createBg = ColAccentPrimaryHover
+	}
+	DrawRoundRect(r.hdc, r.theme, createRc, r.s(5), createBg, false, 0, 0)
+	DrawTextInRect(r.hdc, "+ 新建", createRc, r.theme.FontCaption, ColTextInverse, DT_CENTER|DT_VCENTER|DT_SINGLELINE)
+
+	return y + rowH
 }
 
 func (r *viewRenderer) drawTaskCard(left, right, y int32, item core.TaskItemView, inTodayFocus bool) int32 {
@@ -944,6 +1019,8 @@ func (r *viewRenderer) drawTaskCard(left, right, y int32, item core.TaskItemView
 	expanded := r.ui != nil && r.ui.expandedTasks[key]
 	isDone := item.Status == core.StatusDone
 	isPulsing := r.isTaskPulsing(key)
+	isManual := item.ScheduleType == config.ScheduleTypeManualRecurring
+	displayTitle := core.FormatTaskDisplayTitle(item.Title, item.Note)
 
 	// 先计算卡片总高度（两遍测量太重，此处用精确累加）
 	pad := r.s(8)
@@ -966,7 +1043,10 @@ func (r *viewRenderer) drawTaskCard(left, right, y int32, item core.TaskItemView
 			bodyH += int32(len(item.Paths)) * r.s(26)
 			bodyH += r.s(4)
 		}
-		bodyH += r.s(28) // 底部微按钮行
+		bodyH += r.s(28) // 底部微按钮操作行 1
+		if isManual && !isDone {
+			bodyH += r.s(26) // 随来随办预约提醒快捷操作行 2
+		}
 	}
 
 	totalH := headerH
@@ -1009,7 +1089,7 @@ func (r *viewRenderer) drawTaskCard(left, right, y int32, item core.TaskItemView
 		Bottom: cardRc.Top + (headerH+cbSize)/2,
 	}
 	cbHitRc := RECT{Left: cbRc.Left - r.s(4), Top: cardRc.Top + r.s(4), Right: cbRc.Right + r.s(4), Bottom: cardRc.Top + headerH - r.s(4)}
-	r.addHit(hitItem{rect: cbHitRc, kind: hitTaskDone, monthKey: item.MonthKey, instanceKey: item.InstanceKey, title: item.Title})
+	r.addHit(hitItem{rect: cbHitRc, kind: hitTaskDone, monthKey: item.MonthKey, instanceKey: item.InstanceKey, title: displayTitle})
 	fillCol := ColAccentPrimary
 	if isDone {
 		fillCol = ColSuccessSolid
@@ -1029,7 +1109,7 @@ func (r *viewRenderer) drawTaskCard(left, right, y int32, item core.TaskItemView
 		titleCol = ColTextDisabled
 	}
 	titleRc := RECT{Left: cbRc.Right + r.s(8), Top: cardRc.Top + r.s(4), Right: cardRc.Right - r.s(22), Bottom: cardRc.Top + r.s(21)}
-	DrawTextInRect(r.hdc, item.Title, titleRc, titleFont, titleCol, DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS)
+	DrawTextInRect(r.hdc, displayTitle, titleRc, titleFont, titleCol, DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS)
 
 	// 副标题元信息（逾期/日期/步骤进度/等待原因）
 	meta, metaCol := formatTaskMeta(item)
@@ -1142,39 +1222,138 @@ func (r *viewRenderer) drawTaskCard(left, right, y int32, item core.TaskItemView
 		curY += r.s(4)
 	}
 
-	// 4) 底部微按钮：「完成」「推迟 1h」「推迟 2h」「今日不再提示」
+	// 4) 底部微按钮区
 	btnH := r.s(22)
 	btnGap := r.s(5)
-	bx := innerL
 	doneLbl := "完成"
 	if isDone {
 		doneLbl = "撤销完成"
 	}
-	actions := []struct {
+
+	type cardAction struct {
 		label   string
 		kind    hitKind
 		primary bool
-	}{
-		{label: doneLbl, kind: hitTaskDone, primary: !isDone},
-		{label: "推迟 1h", kind: hitTaskSnooze1h},
-		{label: "推迟 2h", kind: hitTaskSnooze2h},
-		{label: "今日不再提示", kind: hitTaskMuteToday},
+		arg     string
 	}
-	for _, act := range actions {
-		w := MeasureTextWidth(r.hdc, act.label, r.theme.FontCaption) + r.s(12)
-		if bx+w > innerR {
-			break
+
+	if !isManual {
+		bx := innerL
+		actions := []cardAction{
+			{label: doneLbl, kind: hitTaskDone, primary: !isDone},
+			{label: "推迟 1h", kind: hitTaskSnooze1h},
+			{label: "推迟 2h", kind: hitTaskSnooze2h},
+			{label: "今日不再提示", kind: hitTaskMuteToday},
 		}
-		aRc := RECT{Left: bx, Top: curY, Right: bx + w, Bottom: curY + btnH}
-		aIdx := r.addHit(hitItem{
-			rect:        aRc,
-			kind:        act.kind,
-			monthKey:    item.MonthKey,
-			instanceKey: item.InstanceKey,
-			title:       item.Title,
-		})
-		r.drawMiniButton(aRc, act.label, r.isHovered(aIdx), act.primary)
-		bx += w + btnGap
+		for _, act := range actions {
+			w := MeasureTextWidth(r.hdc, act.label, r.theme.FontCaption) + r.s(12)
+			if bx+w > innerR {
+				break
+			}
+			aRc := RECT{Left: bx, Top: curY, Right: bx + w, Bottom: curY + btnH}
+			aIdx := r.addHit(hitItem{
+				rect:        aRc,
+				kind:        act.kind,
+				monthKey:    item.MonthKey,
+				instanceKey: item.InstanceKey,
+				title:       displayTitle,
+			})
+			r.drawMiniButton(aRc, act.label, r.isHovered(aIdx), act.primary)
+			bx += w + btnGap
+		}
+	} else {
+		// 随来随办操作行 1：完成/撤销完成 + （到期/逾期时：推迟 1h / 今日不再提示）+ 删除
+		row1 := []cardAction{
+			{label: doneLbl, kind: hitTaskDone, primary: !isDone},
+		}
+		if !isDone && (item.IsDueToday || item.IsOverdue) {
+			row1 = append(row1,
+				cardAction{label: "推迟 1h", kind: hitTaskSnooze1h},
+				cardAction{label: "今日不再提示", kind: hitTaskMuteToday},
+			)
+		}
+		row1 = append(row1, cardAction{label: "删除", kind: hitManualDelete})
+
+		bx := innerL
+		for _, act := range row1 {
+			w := MeasureTextWidth(r.hdc, act.label, r.theme.FontCaption) + r.s(12)
+			if bx+w > innerR {
+				break
+			}
+			aRc := RECT{Left: bx, Top: curY, Right: bx + w, Bottom: curY + btnH}
+			aIdx := r.addHit(hitItem{
+				rect:        aRc,
+				kind:        act.kind,
+				monthKey:    item.MonthKey,
+				instanceKey: item.InstanceKey,
+				title:       displayTitle,
+			})
+			r.drawMiniButton(aRc, act.label, r.isHovered(aIdx), act.primary)
+			bx += w + btnGap
+		}
+
+		// 随来随办操作行 2（仅未完成）：本月20日提醒 / 次月20日提醒 / 清除提醒
+		if !isDone {
+			curY += r.s(26)
+			now := r.snap.Now
+			if now.IsZero() {
+				now = time.Now()
+			}
+			today := core.DateFromTime(now)
+			thisMonth, nextMonth := core.ManualFollowUpDates(today, 20)
+
+			var row2 []cardAction
+			if thisMonth != nil {
+				lbl := "本月20日提醒"
+				active := item.ScheduledDate != nil && item.ScheduledDate.Equal(*thisMonth)
+				if active {
+					lbl = "✓ 本月20日"
+				}
+				row2 = append(row2, cardAction{
+					label:   lbl,
+					kind:    hitManualSetDueDate,
+					primary: active,
+					arg:     thisMonth.String(),
+				})
+			}
+			nextLbl := "次月20日提醒"
+			nextActive := item.ScheduledDate != nil && item.ScheduledDate.Equal(nextMonth)
+			if nextActive {
+				nextLbl = "✓ 次月20日"
+			}
+			row2 = append(row2, cardAction{
+				label:   nextLbl,
+				kind:    hitManualSetDueDate,
+				primary: nextActive,
+				arg:     nextMonth.String(),
+			})
+			if item.ScheduledDate != nil {
+				row2 = append(row2, cardAction{
+					label: "清除提醒",
+					kind:  hitManualSetDueDate,
+					arg:   "",
+				})
+			}
+
+			bx2 := innerL
+			for _, act := range row2 {
+				w := MeasureTextWidth(r.hdc, act.label, r.theme.FontCaption) + r.s(12)
+				if bx2+w > innerR {
+					break
+				}
+				aRc := RECT{Left: bx2, Top: curY, Right: bx2 + w, Bottom: curY + btnH}
+				aIdx := r.addHit(hitItem{
+					rect:        aRc,
+					kind:        act.kind,
+					monthKey:    item.MonthKey,
+					instanceKey: item.InstanceKey,
+					label:       act.arg,
+					title:       displayTitle,
+				})
+				r.drawMiniButton(aRc, act.label, r.isHovered(aIdx), act.primary)
+				bx2 += w + btnGap
+			}
+		}
 	}
 
 	return cardRc.Bottom

@@ -97,7 +97,9 @@ WorkPin 严格执行**配置与运行数据分离**：
    - `daily_remind` (boolean, 可选): 仅在 `after_task` 配置了 `end_day` 时生效，表示窗口期内未完成时是否每天在 `remind_time` 温和提醒一次，默认 `true`。设为 `false` 时仅在窗口首日提醒一次（若首日错过则在后续唤醒补提醒一次）。
 
 5. **`manual_recurring`（随来随办 / 常规模板任务）**
-   - 无需额外必填参数。平时收起在模板快捷区，用户可在贴纸中一键「新建一次执行实例」，自动带出预置 `steps`、`hint` 与 `paths` 进行独立跟踪。
+   - 无需额外必填参数。平时收起在「随来随办模板」抽屉中，用户可在贴纸内选择模板并填写可选备注/批次号（回车或点击新建）生成独立执行实例，自动带出并固化当时的 `title_snapshot` 与 `steps_snapshot` 进行独立跟踪。
+   - **跨月自动延续**：未完成的 `manual_recurring` 实例跨月（含跨多月）不会退化到「上月未清零」，而是自动延续展示在当前月份视图并完整保留原步骤清单、备注与来源月份键；携带标题或步骤快照的历史实例（应用新建时均自动固化快照）在模板移除或停用后仍保留展示与操作。
+   - **可选预约提醒日（`due_date`）与删除**：实例支持按需设置或清除预约提醒日（例如快捷预约本月/次月 20 日提醒）；未到日归入进行中静默等待，当日到达 `remind_time`（默认 `default_remind_time`）或逾期时自动升入「今日重点 / 逾期提醒」并触发定时/补提醒，同时支持推迟、今日静默与手动删除实例。
 
 ---
 
@@ -446,9 +448,10 @@ WorkPin 严格执行**配置与运行数据分离**：
 - **`months`（按 `YYYY-MM` 归档）**：每月独立子树，跨月自动新建当月节点并完整保留历史月份记录。
   - 单次月度任务（`nth_workday`、`window`、`after_task`）：状态键直接为 `<task_id>`（例如 `"monthly_base_archive"`）。
   - 固定日期任务（`fixed_days`，无论单日还是多日）：状态键统一为 `<task_id>#dNN`（`NN` 为两位补零的原始配置日号，例如 `"periodic_notice_dispatch#d10"`、`"periodic_notice_dispatch#d15"`），避免多日经节假日调整撞到同一天时 key 碰撞，同时保证更新节假日表或调整 `days` 顺序时不丢失进度。
-  - 随来随办模板任务（`manual_recurring`）：用户每次新建实例生成 `<task_id>@<序号>`（例如 `"adhoc_record_creation@1"`），可附带自定义实例备注 `note`。
+  - 随来随办模板任务（`manual_recurring`）：用户每次新建实例生成 `<task_id>@<序号>`（例如 `"adhoc_record_creation@1"`），可附带自定义实例备注 `note`（界面展示为 `<模板名> · <备注>`），并可按需写入 `due_date`（`YYYY-MM-DD`）开启预约提醒。
 - **单条任务状态字段**：
   - `status`: `"pending"` | `"in_progress"` | `"done"`
+  - `due_date`: 可选 `YYYY-MM-DD`，用于 `after_task` 后继截止日或 `manual_recurring` 实例的预约提醒日（为空表示无预约提醒）
   - `completed_at`: ISO-8601 本地时间戳（未完成时为 `null`）
   - `steps_done`: 已勾选的子步骤 `id` 列表
   - `snoozed_until`: 推迟提醒截止时间戳（无推迟时为 `null`）
@@ -501,6 +504,12 @@ WorkPin 严格执行**配置与运行数据分离**：
       "adhoc_record_creation@1": {
         "status": "in_progress",
         "note": "第四季度临时汇总建档",
+        "title_snapshot": "常规专项建档流程",
+        "steps_snapshotted": true,
+        "steps_snapshot": [
+          { "id": "s1", "text": "汇总基础资料并检查必填字段", "required": true },
+          { "id": "s2", "text": "完成系统建档并归档回执", "required": true }
+        ],
         "completed_at": null,
         "steps_done": ["s1"],
         "snoozed_until": null,

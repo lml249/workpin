@@ -450,3 +450,102 @@ func TestReminderAfterTaskWindowDailyOnceMissedAndOverdue(t *testing.T) {
 		t.Fatalf("11-13 10:00 EvaluateTick after_once = (%+v, %v), want overdue", r, ok)
 	}
 }
+
+func TestManualRecurringDueDateReminders(t *testing.T) {
+	cfg := &config.Config{
+		SchemaVersion: 1,
+		Settings:      config.DefaultSettings(),
+		Tasks: []config.Task{
+			{
+				ID:           "adhoc_archive",
+				Title:        "常规专项建档",
+				RemindTime:   "09:30",
+				StrongRemind: true,
+				Schedule:     config.Schedule{Type: config.ScheduleTypeManualRecurring},
+			},
+		},
+	}
+
+	st := NewEmptyState()
+	dec10 := time.Date(2026, 12, 10, 10, 0, 0, 0, testLoc())
+	kNoDue, err := CreateManualInstance(cfg, st, "2026-12", "adhoc_archive", "批次A", dec10)
+	if err != nil {
+		t.Fatalf("CreateManualInstance kNoDue failed: %v", err)
+	}
+	kDue, err := CreateManualInstance(cfg, st, "2026-12", "adhoc_archive", "批次B", dec10)
+	if err != nil {
+		t.Fatalf("CreateManualInstance kDue failed: %v", err)
+	}
+	if err := SetManualInstanceDueDate(st, "2026-12", kDue, "2027-01-20", dec10); err != nil {
+		t.Fatalf("SetManualInstanceDueDate failed: %v", err)
+	}
+
+	planner := NewReminderPlanner()
+
+	// 1. 未到日（2027-01-19 10:00）：无 DueDate 与未来 DueDate 均不提醒。
+	t19 := time.Date(2027, 1, 19, 10, 0, 0, 0, testLoc())
+	if due := planner.EvaluateTick(cfg, st, t19); len(due) != 0 {
+		t.Fatalf("2027-01-19 expected 0 reminders, got %+v", due)
+	}
+
+	// 1.5 未来预约日（2027-01-20 > 2027-01-19）即使存在已到期的 SnoozedUntil，也不得提前触发 Tick 或 Missed。
+	st.Months["2026-12"][kDue].SnoozedUntil = stringPtr(t19.Add(-10 * time.Minute).Format(time.RFC3339))
+	if due := planner.EvaluateTick(cfg, st, t19); len(due) != 0 {
+		t.Fatalf("future due_date manual instance must not trigger EvaluateTick via SnoozedUntil, got %+v", due)
+	}
+	if missed := planner.EvaluateMissed(cfg, st, t19, "wake-19"); len(missed) != 0 {
+		t.Fatalf("future due_date manual instance must not trigger EvaluateMissed via SnoozedUntil, got %+v", missed)
+	}
+	st.Months["2026-12"][kDue].SnoozedUntil = nil
+
+	// 2. 当日未到 remind_time（2027-01-20 09:00）：不提醒。
+	if due := planner.EvaluateTick(cfg, st, time.Date(2027, 1, 20, 9, 0, 0, 0, testLoc())); len(due) != 0 {
+		t.Fatalf("2027-01-20 09:00 expected 0 reminders, got %+v", due)
+	}
+
+	// 3. 当日到 remind_time（2027-01-20 09:30）：命中 kDue，Title 包含批次备注，不命中 kNoDue。
+	t20 := time.Date(2027, 1, 20, 9, 30, 0, 0, testLoc())
+	due20 := planner.EvaluateTick(cfg, st, t20)
+	if len(due20) != 1 || due20[0].InstanceKey != kDue || due20[0].Title != "常规专项建档 · 批次B" || due20[0].SourceMonth != "2026-12" {
+		t.Fatalf("2027-01-20 09:30 EvaluateTick = %+v, want single %s with title '常规专项建档 · 批次B'", due20, kDue)
+	}
+	if due20[0].InstanceKey == kNoDue {
+		t.Fatalf("kNoDue should never remind")
+	}
+
+	// MarkReminded 应写回原月 2026-12，同日再次 Tick 防重不再弹出。
+	planner.MarkReminded(st, due20, t20, "")
+	if st.Months["2026-12"][kDue].LastRemindedDate != "2027-01-20" {
+		t.Fatalf("expected LastRemindedDate written to source month 2026-12, got %q", st.Months["2026-12"][kDue].LastRemindedDate)
+	}
+	if again := planner.EvaluateTick(cfg, st, t20.Add(5*time.Minute)); len(again) != 0 {
+		t.Fatalf("same-day second tick should be deduped, got %+v", again)
+	}
+
+	// 4. Snooze 1h 后到期再次提醒。
+	if err := SnoozeInstance(st, "2026-12", kDue, time.Hour, t20); err != nil {
+		t.Fatalf("SnoozeInstance failed: %v", err)
+	}
+	if snoozeEarly := planner.EvaluateTick(cfg, st, t20.Add(30*time.Minute)); len(snoozeEarly) != 0 {
+		t.Fatalf("before snooze expiry expected 0 reminders, got %+v", snoozeEarly)
+	}
+	snoozeDue := planner.EvaluateTick(cfg, st, t20.Add(time.Hour))
+	if len(snoozeDue) != 1 || !snoozeDue[0].IsSnoozeDue || snoozeDue[0].Title != "常规专项建档 · 批次B" {
+		t.Fatalf("after snooze expiry got %+v", snoozeDue)
+	}
+
+	// 5. 今日静默生效。
+	if err := MuteInstanceToday(st, "2026-12", kDue, t20); err != nil {
+		t.Fatalf("MuteInstanceToday failed: %v", err)
+	}
+	if muted := planner.EvaluateTick(cfg, st, t20.Add(time.Hour)); len(muted) != 0 {
+		t.Fatalf("muted today expected 0 reminders, got %+v", muted)
+	}
+
+	// 6. 次日逾期（2027-01-21 08:00）：EvaluateMissed 命中且 IsOverdue=true。
+	st.Months["2026-12"][kDue].SnoozedUntil = nil
+	missed21 := planner.EvaluateMissed(cfg, st, time.Date(2027, 1, 21, 8, 0, 0, 0, testLoc()), "wake-21")
+	if len(missed21) != 1 || !missed21[0].IsOverdue || missed21[0].InstanceKey != kDue {
+		t.Fatalf("2027-01-21 08:00 EvaluateMissed = %+v, want overdue %s", missed21, kDue)
+	}
+}

@@ -585,3 +585,104 @@ func TestControllerPollConfigClearsErrorWhenRevertedToValidConfig(t *testing.T) 
 		t.Fatalf("控制器缓存快照的 ConfigError 亦应清空，got %q", gotSnap.ConfigError)
 	}
 }
+
+func TestControllerManualInstanceDueDateAndDeletePersistence(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfgJSON := `{
+  "schema_version": 1,
+  "settings": {
+    "default_remind_time": "09:30",
+    "startup_missed_reminder": true
+  },
+  "holidays": {
+    "2026": {"off_days": [], "work_days": []},
+    "2027": {"off_days": [], "work_days": []}
+  },
+  "tasks": [
+    {
+      "id": "adhoc_archive",
+      "title": "常规专项建档",
+      "schedule": {"type": "manual_recurring"},
+      "steps": [
+        {"id": "s1", "text": "阶段一", "required": true},
+        {"id": "s2", "text": "阶段二", "required": true}
+      ]
+    }
+  ]
+}`
+	writeTestFile(t, cfgPath, cfgJSON)
+
+	curNow := time.Date(2026, 12, 10, 10, 0, 0, 0, time.Local)
+	nowFn := func() time.Time { return curNow }
+
+	ctrl, err := OpenController(dir, nowFn)
+	if err != nil {
+		t.Fatalf("OpenController 失败: %v", err)
+	}
+
+	instKey, snap1, err := ctrl.CreateManualInstance("adhoc_archive", "批次A")
+	if err != nil {
+		t.Fatalf("CreateManualInstance 失败: %v", err)
+	}
+	if instKey != "adhoc_archive@1" {
+		t.Fatalf("首次新建 key = %q, want adhoc_archive@1", instKey)
+	}
+	if len(snap1.MonthView.InProgress) != 1 || snap1.MonthView.InProgress[0].Note != "批次A" {
+		t.Fatalf("新建实例未进入 InProgress: %+v", snap1.MonthView.InProgress)
+	}
+
+	// 设 2026-12-20 提醒并关闭重开，验证落盘与恢复。
+	snap2, err := ctrl.SetManualInstanceDueDate("2026-12", instKey, "2026-12-20")
+	if err != nil {
+		t.Fatalf("SetManualInstanceDueDate 失败: %v", err)
+	}
+	if len(snap2.MonthView.InProgress) != 1 || snap2.MonthView.InProgress[0].ScheduledDate == nil || snap2.MonthView.InProgress[0].ScheduledDate.String() != "2026-12-20" {
+		t.Fatalf("设提醒后 ScheduledDate 未生效: %+v", snap2.MonthView.InProgress)
+	}
+	if err := ctrl.Close(); err != nil {
+		t.Fatalf("Close 失败: %v", err)
+	}
+
+	// 重开控制器：到 2026-12-20 09:30 时应升入 TodayFocus。
+	curNow = time.Date(2026, 12, 20, 9, 30, 0, 0, time.Local)
+	ctrl2, err := OpenController(dir, nowFn)
+	if err != nil {
+		t.Fatalf("reopen OpenController 失败: %v", err)
+	}
+
+	snapReopen := ctrl2.Snapshot()
+	if len(snapReopen.MonthView.TodayFocus) != 1 || snapReopen.MonthView.TodayFocus[0].InstanceKey != instKey || !snapReopen.MonthView.TodayFocus[0].IsDueToday {
+		t.Fatalf("重开后 2026-12-20 应在 TodayFocus: %+v", snapReopen.MonthView.TodayFocus)
+	}
+
+	// 删除实例并重开验证彻底删除。
+	snapDel, err := ctrl2.DeleteManualInstance("2026-12", instKey)
+	if err != nil {
+		t.Fatalf("DeleteManualInstance 失败: %v", err)
+	}
+	if len(snapDel.MonthView.TodayFocus) != 0 || len(snapDel.MonthView.InProgress) != 0 {
+		t.Fatalf("删除实例后应从视图移除: today=%+v inProgress=%+v", snapDel.MonthView.TodayFocus, snapDel.MonthView.InProgress)
+	}
+	if err := ctrl2.Close(); err != nil {
+		t.Fatalf("Close ctrl2 失败: %v", err)
+	}
+
+	ctrl3, err := OpenController(dir, nowFn)
+	if err != nil {
+		t.Fatalf("reopen3 OpenController 失败: %v", err)
+	}
+	defer ctrl3.Close()
+	if snap3 := ctrl3.Snapshot(); len(snap3.MonthView.TodayFocus) != 0 || len(snap3.MonthView.InProgress) != 0 {
+		t.Fatalf("删除持久化后重开不应再出现实例: today=%+v inProgress=%+v", snap3.MonthView.TodayFocus, snap3.MonthView.InProgress)
+	}
+
+	// 持久化重开后同月再次新建实例，序号必须单调递增为 @2，绝不复用已删除的 @1。
+	instKey2, _, err := ctrl3.CreateManualInstance("adhoc_archive", "批次B")
+	if err != nil {
+		t.Fatalf("reopen3 CreateManualInstance 失败: %v", err)
+	}
+	if instKey2 != "adhoc_archive@2" {
+		t.Fatalf("重开后再次新建 key = %q, want adhoc_archive@2（不得复用已删除序号）", instKey2)
+	}
+}

@@ -418,3 +418,202 @@ func TestSyncDependentAfterTaskDueDateWindowAndLegacy(t *testing.T) {
 			m["after_win_end"].DueDate, m["after_win_day25"].DueDate, m["after_legacy"].DueDate)
 	}
 }
+
+func TestFormatTaskDisplayTitle(t *testing.T) {
+	cases := []struct {
+		title string
+		note  string
+		want  string
+	}{
+		{"常规专项建档", "批次A", "常规专项建档 · 批次A"},
+		{"常规专项建档", "  批次A  ", "常规专项建档 · 批次A"},
+		{"常规专项建档", "", "常规专项建档"},
+		{"常规专项建档", "   \t ", "常规专项建档"},
+	}
+	for _, tc := range cases {
+		if got := FormatTaskDisplayTitle(tc.title, tc.note); got != tc.want {
+			t.Fatalf("FormatTaskDisplayTitle(%q, %q) = %q, want %q", tc.title, tc.note, got, tc.want)
+		}
+	}
+}
+
+func TestSetManualInstanceDueDate(t *testing.T) {
+	cfg := &config.Config{
+		SchemaVersion: 1,
+		Settings:      config.DefaultSettings(),
+		Tasks: []config.Task{
+			{
+				ID:       "adhoc_archive",
+				Title:    "常规专项建档",
+				Schedule: config.Schedule{Type: config.ScheduleTypeManualRecurring},
+			},
+		},
+	}
+	st := NewEmptyState()
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, testLoc())
+	key, err := CreateManualInstance(cfg, st, "2026-12", "adhoc_archive", "批次A", now)
+	if err != nil {
+		t.Fatalf("CreateManualInstance failed: %v", err)
+	}
+
+	// 预置旧的 snooze/mute/reminded，验证设期后全部清空。
+	prog := st.Months["2026-12"][key]
+	prog.SnoozedUntil = stringPtr("2026-12-05T12:00:00+08:00")
+	prog.MutedDate = stringPtr("2026-12-05")
+	prog.LastRemindedDate = "2026-12-05"
+	prog.LastRemindedBatch = "startup:1"
+
+	// 设置合法日期。
+	if err := SetManualInstanceDueDate(st, "2026-12", key, "2026-12-20", now); err != nil {
+		t.Fatalf("SetManualInstanceDueDate failed: %v", err)
+	}
+	if prog.DueDate != "2026-12-20" {
+		t.Fatalf("DueDate = %q, want 2026-12-20", prog.DueDate)
+	}
+	if prog.SnoozedUntil != nil || prog.MutedDate != nil || prog.LastRemindedDate != "" || prog.LastRemindedBatch != "" {
+		t.Fatalf("expected reminder flags cleared, got %+v", prog)
+	}
+
+	// 清空日期。
+	prog.LastRemindedDate = "2026-12-20"
+	if err := SetManualInstanceDueDate(st, "2026-12", key, "   ", now.Add(time.Minute)); err != nil {
+		t.Fatalf("clear SetManualInstanceDueDate failed: %v", err)
+	}
+	if prog.DueDate != "" || prog.LastRemindedDate != "" {
+		t.Fatalf("expected DueDate and LastRemindedDate cleared, got %+v", prog)
+	}
+
+	// 非法日期、非 manual key、不存在实例、nil state 均应拒绝。
+	if err := SetManualInstanceDueDate(st, "2026-12", key, "2026-02-30", now); err == nil {
+		t.Fatalf("expected error for invalid date")
+	}
+	if err := SetManualInstanceDueDate(st, "2026-12", "adhoc_archive#d01", "2026-12-20", now); err == nil {
+		t.Fatalf("expected error for non-manual instance key")
+	}
+	if err := SetManualInstanceDueDate(st, "2026-12", "adhoc_archive@99", "2026-12-20", now); err == nil {
+		t.Fatalf("expected error for missing instance")
+	}
+	if err := SetManualInstanceDueDate(nil, "2026-12", key, "2026-12-20", now); err == nil {
+		t.Fatalf("expected error for nil state")
+	}
+}
+
+func TestDeleteManualInstanceAndNoResurrectOrReuse(t *testing.T) {
+	req := true
+	cfg := &config.Config{
+		SchemaVersion: 1,
+		Settings:      config.DefaultSettings(),
+		Tasks: []config.Task{
+			{
+				ID:       "adhoc_archive",
+				Title:    "常规专项建档",
+				Schedule: config.Schedule{Type: config.ScheduleTypeManualRecurring},
+				Steps: []config.Step{
+					{ID: "s1", Text: "阶段一", Required: &req},
+				},
+			},
+		},
+	}
+	st := NewEmptyState()
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, testLoc())
+	key1, err := CreateManualInstance(cfg, st, "2026-12", "adhoc_archive", "批次A", now)
+	if err != nil {
+		t.Fatalf("CreateManualInstance failed: %v", err)
+	}
+	if key1 != "adhoc_archive@1" {
+		t.Fatalf("first key = %q, want adhoc_archive@1", key1)
+	}
+
+	if err := DeleteManualInstance(st, "2026-12", "adhoc_archive#d01", now); err == nil {
+		t.Fatalf("expected error for non-manual key")
+	}
+	if err := DeleteManualInstance(st, "2026-12", "adhoc_archive@99", now); err == nil {
+		t.Fatalf("expected error for non-existent key")
+	}
+	if err := DeleteManualInstance(st, "2026-12", key1, now); err != nil {
+		t.Fatalf("DeleteManualInstance failed: %v", err)
+	}
+	if _, exists := st.Months["2026-12"][key1]; exists {
+		t.Fatalf("expected instance %s deleted", key1)
+	}
+	// 再次删除应返回不存在错误。
+	if err := DeleteManualInstance(st, "2026-12", key1, now); err == nil {
+		t.Fatalf("expected error deleting already removed instance")
+	}
+
+	// 删除后，ToggleTaskDone / ToggleStep / SnoozeInstance / MuteInstanceToday 均须报错且绝不复活空记录。
+	if _, err := ToggleTaskDone(cfg, st, "2026-12", key1, now); err == nil {
+		t.Fatalf("ToggleTaskDone on deleted manual instance should fail")
+	}
+	if _, err := ToggleStep(cfg, st, "2026-12", key1, "s1", now); err == nil {
+		t.Fatalf("ToggleStep on deleted manual instance should fail")
+	}
+	if err := SnoozeInstance(st, "2026-12", key1, time.Hour, now); err == nil {
+		t.Fatalf("SnoozeInstance on deleted manual instance should fail")
+	}
+	if err := MuteInstanceToday(st, "2026-12", key1, now); err == nil {
+		t.Fatalf("MuteInstanceToday on deleted manual instance should fail")
+	}
+	if _, resurrected := st.Months["2026-12"][key1]; resurrected {
+		t.Fatalf("deleted manual instance %s must not be resurrected", key1)
+	}
+
+	// 同月删除最大序号实例后再次创建，序号必须严格递增至 @2 而非复用 @1。
+	key2, err := CreateManualInstance(cfg, st, "2026-12", "adhoc_archive", "批次B", now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("second CreateManualInstance failed: %v", err)
+	}
+	if key2 != "adhoc_archive@2" {
+		t.Fatalf("second key after deleting @1 = %q, want adhoc_archive@2", key2)
+	}
+
+	// 兼容存量旧版 data.json（ManualSeq == nil）：删除已有 @1 后再次创建仍须生成 @2 而非复用 @1。
+	legacyState := NewEmptyState()
+	legacyState.ManualSeq = nil
+	EnsureMonth(legacyState, "2026-12")["adhoc_archive@1"] = &TaskProgress{
+		Status:           StatusInProgress,
+		Note:             "存量批次",
+		TitleSnapshot:    "常规专项建档",
+		StepsSnapshotted: true,
+		StepsDone:        make([]string, 0),
+	}
+	if err := DeleteManualInstance(legacyState, "2026-12", "adhoc_archive@1", now); err != nil {
+		t.Fatalf("legacy DeleteManualInstance failed: %v", err)
+	}
+	legacyKey2, err := CreateManualInstance(cfg, legacyState, "2026-12", "adhoc_archive", "新批次", now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("legacy CreateManualInstance failed: %v", err)
+	}
+	if legacyKey2 != "adhoc_archive@2" {
+		t.Fatalf("legacy key after deleting @1 = %q, want adhoc_archive@2", legacyKey2)
+	}
+}
+
+func TestManualFollowUpDates(t *testing.T) {
+	// 1~19日：返回本月20日与次月20日。
+	thisM, nextM := ManualFollowUpDates(NewDate(2026, 12, 19), 20)
+	if thisM == nil || !thisM.Equal(NewDate(2026, 12, 20)) {
+		t.Fatalf("2026-12-19 thisMonth = %v, want 2026-12-20", thisM)
+	}
+	if !nextM.Equal(NewDate(2027, 1, 20)) {
+		t.Fatalf("2026-12-19 nextMonth = %v, want 2027-01-20", nextM)
+	}
+
+	// 20日当天：thisMonth 为 nil，仅返回次月20日（含跨年 12月->次年1月）。
+	thisM20, nextM20 := ManualFollowUpDates(NewDate(2026, 12, 20), 20)
+	if thisM20 != nil {
+		t.Fatalf("2026-12-20 thisMonth = %v, want nil", thisM20)
+	}
+	if !nextM20.Equal(NewDate(2027, 1, 20)) {
+		t.Fatalf("2026-12-20 nextMonth = %v, want 2027-01-20", nextM20)
+	}
+
+	// 31日：thisMonth 为 nil，次月2月夹取处理（如 anchorDay=30 时 2月夹取至28日）。
+	thisMF, nextMF := ManualFollowUpDates(NewDate(2026, 1, 31), 30)
+	if thisMF != nil {
+		t.Fatalf("2026-01-31 thisMonth = %v, want nil", thisMF)
+	}
+	if !nextMF.Equal(NewDate(2026, 2, 28)) {
+		t.Fatalf("2026-01-31 anchor=30 nextMonth = %v, want 2026-02-28", nextMF)
+	}
+}

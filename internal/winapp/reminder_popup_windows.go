@@ -162,6 +162,62 @@ func (p *ReminderPopupWindow) Hide() {
 	_, _, _ = procShowWindow.Call(p.hwnd, SW_HIDE)
 }
 
+// DismissInstance 从当前提醒浮窗移除已删除、已完成或已改期的任务实例，防止旧浮窗继续操作失效条目。
+func (p *ReminderPopupWindow) DismissInstance(monthKey, instanceKey string) {
+	if p == nil || len(p.items) == 0 || instanceKey == "" {
+		return
+	}
+	filtered := make([]core.ReminderItem, 0, len(p.items))
+	removed := false
+	for _, it := range p.items {
+		if it.Kind == core.ItemKindTask &&
+			it.InstanceKey == instanceKey &&
+			(it.MonthKey == monthKey || it.SourceMonth == monthKey) {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, it)
+	}
+	if !removed {
+		return
+	}
+	if len(filtered) == 0 {
+		p.items = nil
+		p.isSummary = false
+		p.hoverIdx = -1
+		p.Hide()
+		return
+	}
+	p.items = filtered
+	p.isSummary = len(filtered) > 1
+	p.hoverIdx = -1
+	if p.hwnd == 0 {
+		return
+	}
+	visible, _, _ := procIsWindowVisible.Call(p.hwnd)
+	if visible == 0 {
+		return
+	}
+	width := int32(Scale(popupLogicalWidth, p.dpi))
+	height := p.computeHeightPx()
+	work := WorkRect{Left: 0, Top: 0, Right: 1366, Bottom: 728}
+	if p.owner != nil {
+		work = p.owner.currentWorkRect()
+	}
+	margin := int32(Scale(16, p.dpi))
+	x := work.Right - width - margin
+	y := work.Bottom - height - margin
+	clamped := ClampFloatingRect(work, x, y, width, height)
+	_, _, _ = procSetWindowPos.Call(
+		p.hwnd,
+		HWND_TOPMOST,
+		uintptr(clamped.Left), uintptr(clamped.Top),
+		uintptr(clamped.Width()), uintptr(clamped.Height()),
+		SWP_NOACTIVATE,
+	)
+	_, _, _ = procInvalidateRect.Call(p.hwnd, 0, 0)
+}
+
 // Destroy 销毁浮窗并释放全部 GDI 资源。
 func (p *ReminderPopupWindow) Destroy() {
 	if p == nil {
